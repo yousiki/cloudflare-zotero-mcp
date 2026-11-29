@@ -86,8 +86,12 @@ jobs:
           mv "$RUNNER_TEMP/package.json" package.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -am "chore(release): $VERSION"
-          git push origin HEAD:main
+          # package.json may already say $VERSION when someone bumped it by hand
+          # without publishing; then there is nothing to commit, release HEAD.
+          if ! git diff --quiet; then
+            git commit -am "chore(release): $VERSION"
+            git push origin HEAD:main
+          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Publish release
