@@ -41,9 +41,11 @@ confirming the item, the file and the filename all landed. `scripts/e2e.ts --wri
 full create → upload → read → rename → delete cycle, but against your real library — expect it
 to leave traces if it fails partway.
 
-**Dependency upgrades are manual.** Run `mise exec -- bun update` and commit `bun.lock` in the same commit
-as `package.json` — CI installs with `--frozen-lockfile`, so a bump without its lockfile fails
-before any test runs. Dependabot only opens security PRs here, for the same reason.
+**Dependency upgrades are automatic** for minor and patch versions: Dependabot's `bun`
+ecosystem updates `bun.lock` with `package.json`, CI merges the PR once it passes, and the
+Tuesday auto-release ships it (see [docs/deployment.md](docs/deployment.md#deploy-releases-with-github-actions)).
+Majors are left open for review. By hand, run `mise exec -- bun update` and commit `bun.lock` in
+the same commit as `package.json` — CI installs with `--frozen-lockfile`.
 
 **Commits** follow Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `chore:`), matching
 the existing history.

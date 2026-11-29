@@ -54,7 +54,18 @@ RRF 融合的混合检索、embedding 模型、重排序器、512 token 分块�
 
 ## 通过 GitHub Actions 部署发布版本
 
-[CD 工作流](../.github/workflows/cd.yml)在 GitHub Release 发布时部署对应的 tag。在
+发布 GitHub Release 会通过 [release 工作流](../.github/workflows/release.yml)部署对应的 tag；
+推送到 `main` 不会部署任何东西。整条流水线无需人工介入即可自动追新：
+
+| 时间（北京时间） | 发生什么 |
+|---|---|
+| 周一 03:00 | Dependabot 按组提交 minor/patch 更新；[CI](../.github/workflows/ci.yml) 通过后自动合并。大版本更新留给人来审。 |
+| 周二 10:00 | [Auto release](../.github/workflows/auto-release.yml) 校验 `main`；若上次发布后有新提交，就升版本号（有 `feat` 提交升 minor，否则升 patch）、发布 Release 并部署。 |
+| 每次部署 | 在 tag 上重新跑检查，部署 Worker，直到线上 `/health` 返回 200、`/mcp` 返回 OAuth 401 才算成功。 |
+
+想立刻发布 `main`，在 Actions 页手动运行 **Auto release**。要回滚，在旧 tag 上手动运行 **Release**。
+
+在
 **Settings → Secrets and variables → Actions** 下添加以下仓库或 `production` 环境 secrets：
 
 | GitHub secret | 值 |
@@ -73,7 +84,7 @@ RRF 融合的混合检索、embedding 模型、重排序器、512 token 分块�
 命名空间，并把 Worker 绑定到自定义域名。不需要预先创建任何搜索资源：命名空间来自部署，实例
 来自首次同步。
 
-发布 Release 会先运行常规的格式、lint、类型和测试检查，然后才部署。五个运行时 secrets 会随
+每次部署都会先运行常规的格式、lint、类型、测试和打包检查。五个运行时 secrets 会随
 Worker 作为一个版本上传，绝不会写入仓库或打印到任务日志。GitHub 的 `production` 环境是可选
 的，但创建它可以添加必需审阅者或部署保护规则。
 

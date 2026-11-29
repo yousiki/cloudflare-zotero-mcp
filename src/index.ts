@@ -28,23 +28,52 @@ class ZoteroMcpApi extends WorkerEntrypoint<Env, AuthProps> {
   }
 }
 
-const provider = new OAuthProvider<Env>({
-  apiRoute: '/mcp',
-  apiHandler: ZoteroMcpApi,
-  defaultHandler: authorizationHandler,
+/**
+ * The provider for one public origin.
+ *
+ * Since workers-oauth-provider 1.0 the RFC 8707 resource is fixed at construction
+ * and becomes every token's audience. The hostname is not in wrangler.jsonc (see
+ * `scripts/deploy.ts`), so the provider is built for the origin a request arrives
+ * on and kept for the life of the isolate. With `workers_dev` and preview URLs
+ * off there is only ever one, so in practice this builds once.
+ *
+ * The resource is `<origin>/mcp`, not the bare origin: 0.x advertised the path the
+ * client connected to, so that is what every existing grant carries, and 1.x
+ * compares audiences exactly. A bare origin would sign every client out.
+ */
+const providers = new Map<string, OAuthProvider<Env>>();
 
-  authorizeEndpoint: '/authorize',
-  tokenEndpoint: '/oauth/token',
-  // Deprecated in the 2026-07-28 spec but still the only path some clients have.
-  clientRegistrationEndpoint: '/oauth/register',
-  // Client ID Metadata Documents: the spec's preferred replacement for DCR.
-  clientIdMetadataDocumentEnabled: true,
+function providerFor(request: Request): OAuthProvider<Env> {
+  const { origin } = new URL(request.url);
+  let provider = providers.get(origin);
+  if (!provider) {
+    provider = new OAuthProvider<Env>({
+      apiRoute: '/mcp',
+      apiHandler: ZoteroMcpApi,
+      defaultHandler: authorizationHandler,
 
-  scopesSupported: [...ALL_SCOPES],
-});
+      authorizeEndpoint: '/authorize',
+      tokenEndpoint: '/oauth/token',
+      // Deprecated in the 2026-07-28 spec but still the only path some clients have.
+      clientRegistrationEndpoint: '/oauth/register',
+      // Client ID Metadata Documents: the spec's preferred replacement for DCR.
+      clientIdMetadataDocumentEnabled: true,
+
+      resourceMetadata: { resource: `${origin}/mcp`, resource_name: 'Zotero MCP' },
+      scopesSupported: [...ALL_SCOPES],
+      onError: ({ status, code, internal }) => {
+        // A 401 is every client's first request to /mcp; anything else is worth a line.
+        if (status !== 401) console.warn('oauth:', { status, code, ...internal });
+      },
+    });
+    providers.set(origin, provider);
+  }
+  return provider;
+}
 
 export default {
-  fetch: (request: Request, env: Env, ctx: ExecutionContext) => provider.fetch(request, env, ctx),
+  fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
+    providerFor(request).fetch(request, env, ctx),
 
   /** Keeps the semantic index in step with the library. */
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {

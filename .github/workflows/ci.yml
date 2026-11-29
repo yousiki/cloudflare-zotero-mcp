@@ -4,20 +4,45 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  check:
+  verify:
+    uses: ./.github/workflows/verify.yml
+
+  # Same rule as siki.moe: merge Dependabot's minor and patch updates once verify
+  # has passed on the exact commit it checked. A major update is left open for a
+  # person, and so is anything outside the bun ecosystem: an Actions update edits
+  # workflows, which GITHUB_TOKEN is not allowed to merge. This job cannot start
+  # before verify succeeds, so no branch protection is needed to hold the merge.
+  automerge:
+    name: Merge Dependabot update
+    needs: verify
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/bun/')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v4
+      - name: Read update metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v3
 
-      - run: bun install --frozen-lockfile
-      - run: bun run format:check
-      - run: bun run lint
-      - run: bun run typecheck
-      - run: bun test
-
-      # Catches Workers-incompatible imports and bundle-size regressions, and
-      # needs no Cloudflare credentials.
-      - run: bun x wrangler deploy --dry-run --outdir=.wrangler/ci
+      - name: Merge
+        if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.html_url }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR" --squash --match-head-commit "$HEAD"

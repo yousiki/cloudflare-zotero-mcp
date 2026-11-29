@@ -16,7 +16,7 @@ src/
     search/       the hybrid AI Search index behind zotero_semantic_search (document, aisearch, types)
     format/       Markdown rendering for tool output
   tools/          one file per tool group, each exporting registerXxxTools(server, context)
-  auth/           the /authorize login page and OAuth props
+  auth/           the /authorize consent page (handler.ts) and its HTML (pages.ts)
   jobs/           the cron-driven AI Search sync
   server.ts       createServer(context) → McpServer with every tool, resource and prompt
   context.ts      ZoteroMcpContext and scope checks
@@ -58,6 +58,11 @@ only in the Markdown, and neither ever reached the model.
 
 **Scopes.** Read tools are ungated; every write tool calls `assertWritable(context)` first. Adding
 a write tool without that call hands write access to read-only tokens.
+
+**The OAuth resource is `<origin>/mcp`, exactly.** workers-oauth-provider 1.x binds every token to
+one canonical resource and compares it byte for byte. 0.x advertised the path the client connected
+to, so existing grants carry `https://<domain>/mcp`; `src/index.ts` builds the provider per origin
+with that value. Changing it to the bare origin, or adding a trailing slash, signs every client out.
 
 **Clients that request no scope.** Claude Code omits `scope` at `/authorize`. Reading that as
 read-only left every write tool unreachable, with no checkbox on the consent page to opt in, so an

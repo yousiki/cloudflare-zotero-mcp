@@ -191,6 +191,53 @@ describe('authorization page', () => {
     expect(kv.store.has('login-attempts:203.0.113.1')).toBe(false);
   });
 
+  test('cancel sends access_denied back to the client without a password', async () => {
+    const { env, granted } = fakeEnv();
+    const form = new URLSearchParams({ decision: 'deny' });
+    const response = await handle(
+      new Request(authorizeUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form,
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(303);
+    const location = new URL(response.headers.get('Location') ?? '');
+    expect(`${location.origin}${location.pathname}`).toBe(CLIENT_REDIRECT);
+    expect(location.searchParams.get('error')).toBe('access_denied');
+    expect(location.searchParams.get('state')).toBe('xyz');
+    expect(granted.scope).toBeUndefined();
+  });
+
+  test('a wrong password keeps the switches as the operator left them', async () => {
+    const { env } = fakeEnv();
+    const body = await (await handle(approvalRequest('hunter2', ['zotero:read']), env)).text();
+
+    expect(body).toMatch(/value="zotero:read" checked/);
+    expect(body).toMatch(/value="zotero:write">/);
+  });
+
+  test('escapes a hostile client name', async () => {
+    const { env } = fakeEnv({
+      OAUTH_PROVIDER: {
+        parseAuthRequest: async () => AUTH_REQUEST,
+        lookupClient: async () => ({ clientId: 'c', clientName: '<script>alert(1)</script>' }),
+      },
+    } as unknown as Partial<Env>);
+    const body = await (await handle(new Request(authorizeUrl), env)).text();
+
+    expect(body).not.toContain('<script>');
+    expect(body).toContain('&lt;script&gt;');
+  });
+
+  test('refuses to be framed', async () => {
+    const { env } = fakeEnv();
+    const response = await handle(new Request(authorizeUrl), env);
+    expect(response.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'none'");
+  });
+
   test('serves health without leaking secret values', async () => {
     const { env } = fakeEnv();
     const response = await handle(new Request('https://zotero-mcp.example.com/health'), env);
