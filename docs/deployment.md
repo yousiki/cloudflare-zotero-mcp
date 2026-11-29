@@ -63,8 +63,18 @@ Set in `wrangler.jsonc`, with the values it ships with:
 
 ## Deploy releases with GitHub Actions
 
-The [CD workflow](../.github/workflows/cd.yml) deploys the exact tag whenever a GitHub Release
-is published. Add these repository or `production` environment secrets under **Settings →
+Publishing a GitHub Release deploys that exact tag, through the
+[release workflow](../.github/workflows/release.yml); pushing to `main` deploys nothing. The
+pipeline keeps itself current without anyone stepping in:
+
+| When (Asia/Shanghai) | What happens |
+|---|---|
+| Monday 03:00 | Dependabot opens grouped minor/patch updates; [CI](../.github/workflows/ci.yml) merges each one after it passes. Majors stay open for a person. |
+| Tuesday 10:00 | [Auto release](../.github/workflows/auto-release.yml) verifies `main`; if anything landed since the last release it bumps the version (minor for a `feat` commit, otherwise patch), publishes the release and deploys it. |
+| Every deploy | Checks run again on the tag, the Worker ships, and the job stays red until the live `/health` answers 200 and `/mcp` answers the OAuth 401. |
+
+Run **Auto release** by hand from the Actions tab to ship `main` now. To roll back, dispatch
+**Release** at an earlier tag. Add these repository or `production` environment secrets under **Settings →
 Secrets and variables → Actions**:
 
 | GitHub secret | Value |
@@ -84,7 +94,7 @@ create the two KV namespaces and the AI Search namespace on the first deployment
 the Worker to the custom domain. No search resource has to be created ahead of time: the
 namespace comes from the deploy and the instance from the first sync.
 
-Publishing a release runs the normal format, lint, type and test checks before deployment. The
+Every deploy runs the normal format, lint, type, test and bundle checks first. The
 five runtime secrets are then uploaded with the Worker as one version; they are never written
 to the repository or printed in the job log. GitHub's `production` environment is optional, but
 creating it lets you add required reviewers or deployment protection rules.

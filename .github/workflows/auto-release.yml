@@ -1,0 +1,108 @@
+name: Auto release
+
+# Ships what is waiting on `main` without anyone having to cut a release.
+#
+# Every Tuesday, after Monday's Dependabot updates have merged, this verifies
+# `main` and — when something has landed since the latest release — bumps the
+# version, publishes a GitHub Release and deploys it. A `feat` commit since the
+# last release makes it a minor bump, anything else a patch. Major versions are a
+# person's call: cut those by hand, as before.
+#
+# A release created with GITHUB_TOKEN does not fire `release: published`, so the
+# deploy is started explicitly by dispatching release.yml at the new tag. That
+# workflow verifies again and smoke-checks the live Worker after deploying.
+
+on:
+  schedule:
+    - cron: '0 2 * * 2' # Tuesday 10:00 Asia/Shanghai
+  workflow_dispatch:
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    with:
+      ref: main
+
+  release:
+    name: Release main
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Decide whether to release
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest="$(gh release view --json tagName --jq .tagName)"
+          if ! printf '%s' "$latest" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Latest release $latest is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          # Release commits are bookkeeping, not changes worth shipping.
+          changes="$(git log --format='%s' "$latest..HEAD" | grep -v '^chore(release): ' || true)"
+          if [ -z "$changes" ]; then
+            echo "Nothing merged since $latest." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          IFS=. read -r major minor patch <<< "${latest#v}"
+          if printf '%s\n' "$changes" | grep -Eq '^feat(\(.+\))?!?: '; then
+            next="$major.$((minor + 1)).0"
+          else
+            next="$major.$minor.$((patch + 1))"
+          fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          {
+            echo "Releasing v$next. Changes since $latest:"
+            echo
+            printf '%s\n' "$changes" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # package.json carries the version the release names, bumped in a commit
+      # of its own the way manual releases always have been.
+      - name: Commit version bump
+        if: steps.plan.outputs.version != ''
+        id: bump
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          jq --indent 2 --arg v "$VERSION" '.version = $v' package.json > "$RUNNER_TEMP/package.json"
+          mv "$RUNNER_TEMP/package.json" package.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "chore(release): $VERSION"
+          git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        if: steps.plan.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.plan.outputs.version }}
+          SHA: ${{ steps.bump.outputs.sha }}
+        run: |
+          gh release create "$TAG" --target "$SHA" --title "$TAG" --generate-notes
+          echo "Published $TAG at $SHA." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy
+        if: steps.plan.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ steps.plan.outputs.version }}
+        run: gh workflow run release.yml --ref "$TAG" -f tag="$TAG"

@@ -1,0 +1,37 @@
+name: Verify
+
+# The single definition of "good enough to ship". ci.yml, release.yml and
+# auto-release.yml all call it, so a pull request, an automatic release and a
+# production deploy are gated on exactly the same checks.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Ref to check out. Empty means the triggering ref.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Format, lint, typecheck, test, bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: jdx/mise-action@v4
+
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun test
+
+      # Catches Workers-incompatible imports and bundle-size regressions, and
+      # needs no Cloudflare credentials.
+      - run: bun x wrangler deploy --dry-run --outdir=.wrangler/ci

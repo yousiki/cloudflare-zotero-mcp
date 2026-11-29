@@ -1,25 +1,43 @@
 version: 2
+
+# Weekly, so a week's updates arrive together on Monday, ci.yml merges the minor
+# and patch ones once they pass, and auto-release.yml ships them on Tuesday. A
+# major update always gets its own pull request, which ci.yml leaves for a
+# person to review.
+#
+# The `bun` ecosystem regenerates bun.lock alongside package.json. The `npm` one
+# did not, which is why these PRs used to fail `bun install --frozen-lockfile`
+# and version updates had to be switched off.
 updates:
-  # Version updates are OFF for npm. Dependabot bumps package.json without
-  # regenerating bun.lock, and CI runs `bun install --frozen-lockfile`, so every
-  # such PR fails before it reaches a single test. A limit of 0 disables the
-  # version-update PRs while leaving Dependabot security updates free to open
-  # their own — those are worth the manual lockfile fix, routine bumps are not.
-  #
-  # Routine upgrades are manual: `bun update`, then commit bun.lock alongside
-  # package.json in one commit.
-  - package-ecosystem: npm
+  - package-ecosystem: bun
     directory: /
-    open-pull-requests-limit: 0
     schedule:
       interval: weekly
+      day: monday
+      time: '03:00'
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 10
     commit-message:
       prefix: chore
+      include: scope
+    groups:
+      # The libraries the server is built from move together, in one PR.
+      runtime:
+        patterns: ['@modelcontextprotocol/*', '@cloudflare/*', 'zod', 'unpdf', 'fflate']
+        update-types: [minor, patch]
+      # Everything else (wrangler, biome, types, ...) shares one PR too.
+      tooling:
+        patterns: ['*']
+        update-types: [minor, patch]
 
-  # Actions have no lockfile, so these land cleanly. Left on.
+  # Workflow changes cannot be merged with GITHUB_TOKEN, so these stay manual;
+  # grouping them keeps it to one pull request a month.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
     commit-message:
       prefix: chore
+    groups:
+      actions:
+        patterns: ['*']
