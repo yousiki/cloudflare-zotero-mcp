@@ -69,7 +69,7 @@ pipeline keeps itself current without anyone stepping in:
 
 | When (Asia/Shanghai) | What happens |
 |---|---|
-| Monday morning | Renovate opens one PR for minor/patch updates and one per major, and merges each once [CI](../.github/workflows/ci.yml) passes. |
+| Every morning | Renovate opens one PR for minor/patch updates and one per major, and merges each once [CI](../.github/workflows/ci.yml) passes. |
 | Tuesday 10:00 | [Auto release](../.github/workflows/auto-release.yml) verifies `main`; if anything landed since the last release it bumps the version (minor for a `feat` commit, otherwise patch), publishes the release and deploys it. |
 | Every deploy | Checks run again on the tag, the Worker ships, and the job stays red until the live `/health` answers 200 and `/mcp` answers the OAuth 401. |
 

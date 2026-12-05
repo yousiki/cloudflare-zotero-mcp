@@ -2,7 +2,7 @@ name: Auto release
 
 # Ships what is waiting on `main` without anyone having to cut a release.
 #
-# Every Tuesday, after Monday's Renovate updates have merged, this verifies
+# Every Tuesday, after the week's daily Renovate updates have merged, this verifies
 # `main` and — when something has landed since the latest release — bumps the
 # version, publishes a GitHub Release and deploys it. A `feat` commit since the
 # last release makes it a minor bump, anything else a patch. Major versions are a
