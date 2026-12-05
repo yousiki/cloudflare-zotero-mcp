@@ -59,7 +59,7 @@ RRF 融合的混合检索、embedding 模型、重排序器、512 token 分块�
 
 | 时间（北京时间） | 发生什么 |
 |---|---|
-| 周一 03:00 | Dependabot 按组提交 minor/patch 更新；[CI](../.github/workflows/ci.yml) 通过后自动合并。大版本更新留给人来审。 |
+| 周一 03:00 | Dependabot 按组提交 minor/patch 更新，大版本更新各开一个 PR；[CI](../.github/workflows/ci.yml) 通过后全部自动合并（Actions 更新需要 Dependabot secret `DEPENDABOT_MERGE_TOKEN`）。 |
 | 周二 10:00 | [Auto release](../.github/workflows/auto-release.yml) 校验 `main`；若上次发布后有新提交，就升版本号（有 `feat` 提交升 minor，否则升 patch）、发布 Release 并部署。 |
 | 每次部署 | 在 tag 上重新跑检查，部署 Worker，直到线上 `/health` 返回 200、`/mcp` 返回 OAuth 401 才算成功。 |
 

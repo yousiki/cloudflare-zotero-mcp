@@ -69,7 +69,7 @@ pipeline keeps itself current without anyone stepping in:
 
 | When (Asia/Shanghai) | What happens |
 |---|---|
-| Monday 03:00 | Dependabot opens grouped minor/patch updates; [CI](../.github/workflows/ci.yml) merges each one after it passes. Majors stay open for a person. |
+| Monday 03:00 | Dependabot opens grouped minor/patch updates and one PR per major; [CI](../.github/workflows/ci.yml) merges each one after it passes (Actions updates need the `DEPENDABOT_MERGE_TOKEN` Dependabot secret). |
 | Tuesday 10:00 | [Auto release](../.github/workflows/auto-release.yml) verifies `main`; if anything landed since the last release it bumps the version (minor for a `feat` commit, otherwise patch), publishes the release and deploys it. |
 | Every deploy | Checks run again on the tag, the Worker ships, and the job stays red until the live `/health` answers 200 and `/mcp` answers the OAuth 401. |
 
