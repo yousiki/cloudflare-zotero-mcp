@@ -17,32 +17,38 @@ jobs:
   verify:
     uses: ./.github/workflows/verify.yml
 
-  # Same rule as siki.moe: merge Dependabot's minor and patch updates once verify
-  # has passed on the exact commit it checked. A major update is left open for a
-  # person, and so is anything outside the bun ecosystem: an Actions update edits
-  # workflows, which GITHUB_TOKEN is not allowed to merge. This job cannot start
+  # Same rule as siki.moe: merge every Dependabot update, majors included, once
+  # verify has passed on the exact commit it checked. An Actions update edits
+  # workflows, which GITHUB_TOKEN is not allowed to merge, so it is merged with
+  # the DEPENDABOT_MERGE_TOKEN Dependabot secret, or left open without one. This job cannot start
   # before verify succeeds, so no branch protection is needed to hold the merge.
   automerge:
     name: Merge Dependabot update
     needs: verify
     if: >-
       github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      startsWith(github.event.pull_request.head.ref, 'dependabot/bun/')
+      github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - name: Read update metadata
-        id: meta
-        uses: dependabot/fetch-metadata@v3
-
       - name: Merge
-        if: steps.meta.outputs.update-type != 'version-update:semver-major'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: gh pr merge "$PR" --squash --match-head-commit "$HEAD"
+          MERGE_TOKEN: ${{ secrets.DEPENDABOT_MERGE_TOKEN }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          # GITHUB_TOKEN may not change workflow files, so an Actions update needs the
+          # DEPENDABOT_MERGE_TOKEN Dependabot secret; without it the PR stays open.
+          if [[ $BRANCH == dependabot/github_actions/* ]]; then
+            if [[ -z $MERGE_TOKEN ]]; then
+              echo "::notice::Actions update left open: no DEPENDABOT_MERGE_TOKEN secret"
+              exit 0
+            fi
+            export GH_TOKEN=$MERGE_TOKEN
+          fi
+          gh pr merge "$PR" --squash --match-head-commit "$HEAD"
