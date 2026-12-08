@@ -35,7 +35,7 @@
     "@cloudflare/workers-oauth-provider": "^1.4.0",
     "@modelcontextprotocol/server": "^2.4.0",
     "fflate": "^0.8.3",
-    "unpdf": "^2.2.3",
+    "unpdf": "^3.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
