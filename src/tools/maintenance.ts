@@ -60,6 +60,8 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
         store: context.store,
         full,
         limit,
+      }).catch(() => {
+        throw new Error('Index sync failed. Check the configured services before resuming.');
       });
       return textResult(
         [

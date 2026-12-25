@@ -49,18 +49,13 @@ export function unzipAttachment(
         return !isBookkeeping(name);
       },
     });
-  } catch (error) {
-    throw new AttachmentZipError(
-      `Could not read the WebDAV zip: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  } catch {
+    throw new AttachmentZipError('Could not read the WebDAV zip.');
   }
 
   const candidates = Object.entries(entries).filter(([name]) => !isBookkeeping(name));
   if (candidates.length === 0) {
-    const seen = Object.keys(entries).join(', ') || '(empty archive)';
-    throw new AttachmentZipError(
-      `The WebDAV zip contains no attachment file, only bookkeeping entries: ${seen}`,
-    );
+    throw new AttachmentZipError('The WebDAV zip contains no attachment file.');
   }
 
   const exact = preferredFilename

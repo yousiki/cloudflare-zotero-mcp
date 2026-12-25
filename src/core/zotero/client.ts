@@ -22,10 +22,10 @@ export class ZoteroApiError extends Error {
   constructor(
     readonly status: number,
     readonly method: string,
-    readonly path: string,
-    readonly body: string,
   ) {
-    super(`Zotero API ${method} ${path} failed with ${status}: ${body.slice(0, 500)}`);
+    super(
+      `Zotero API ${method} failed with ${status}.${status === 412 ? ' Read the current version before continuing.' : ''}`,
+    );
     this.name = 'ZoteroApiError';
   }
 }
@@ -35,8 +35,8 @@ export class ZoteroApiError extends Error {
  * based the write on. Callers should re-read and decide, never blindly retry.
  */
 export class ZoteroConflictError extends ZoteroApiError {
-  constructor(method: string, path: string, body: string) {
-    super(412, method, path, body);
+  constructor(method: string) {
+    super(412, method);
     this.name = 'ZoteroConflictError';
   }
 }
@@ -106,7 +106,7 @@ export class ZoteroClient {
 
   private async fetchCurrentKey(): Promise<string> {
     const { response } = await this.request('/keys/current');
-    const info = (await response.json()) as { userID?: number };
+    const info = (await zoteroJson(response)) as { userID?: number };
     if (!info.userID) {
       throw new Error('Could not determine the Zotero library id from the API key');
     }
@@ -139,13 +139,16 @@ export class ZoteroClient {
     for (;;) {
       await this.backoff.wait();
       const response = await this.limiter.run(() =>
-        this.doFetch(url, { method, headers, body: options.body }),
+        this.doFetch(url, { method, headers, body: options.body, redirect: 'manual' }).catch(() => {
+          throw new Error('Zotero request failed. Check connectivity and try again.');
+        }),
       );
       this.backoff.noteResponse(response);
 
+      if (!response.ok) await response.body?.cancel().catch(() => undefined);
       if (response.status === 429 || response.status === 503) {
         if (attempt >= this.maxRetries) {
-          throw new ZoteroApiError(response.status, method, path, await safeText(response));
+          throw new ZoteroApiError(response.status, method);
         }
         const retryAfter = parseRetryAfter(response.headers.get('Retry-After'));
         await sleep(retryAfter > 0 ? retryAfter * 1000 : 2 ** attempt * 500);
@@ -154,11 +157,11 @@ export class ZoteroClient {
       }
 
       if (response.status === 412) {
-        throw new ZoteroConflictError(method, path, await safeText(response));
+        throw new ZoteroConflictError(method);
       }
 
       if (!response.ok && response.status !== 304) {
-        throw new ZoteroApiError(response.status, method, path, await safeText(response));
+        throw new ZoteroApiError(response.status, method);
       }
 
       return {
@@ -171,7 +174,7 @@ export class ZoteroClient {
 
   private async getJson<T>(path: string, query?: QueryParams): Promise<ZoteroPage<T>> {
     const { response, lastModifiedVersion, totalResults } = await this.request(path, { query });
-    const items = (await response.json()) as T[];
+    const items = (await zoteroJson(response)) as T[];
     return { items, lastModifiedVersion, totalResults };
   }
 
@@ -227,7 +230,7 @@ export class ZoteroClient {
 
   async getItem(key: string, query: QueryParams = {}): Promise<ZoteroItem> {
     const { response } = await this.request(`${await this.prefix()}/items/${key}`, { query });
-    return (await response.json()) as ZoteroItem;
+    return (await zoteroJson(response)) as ZoteroItem;
   }
 
   async getItemChildren(key: string, query: QueryParams = {}): Promise<ZoteroItem[]> {
@@ -247,7 +250,7 @@ export class ZoteroClient {
         query: { limit: MAX_PAGE_SIZE, includeTrashed: 1 },
       },
     );
-    const children = (await response.json()) as ZoteroItem[];
+    const children = (await zoteroJson(response)) as ZoteroItem[];
     if (
       !Array.isArray(children) ||
       children.length !== totalResults ||
@@ -279,7 +282,7 @@ export class ZoteroClient {
       const { response } = await this.request(
         `${await this.prefix()}/items/${attachmentKey}/fulltext`,
       );
-      return (await response.json()) as ZoteroFulltext;
+      return (await zoteroJson(response)) as ZoteroFulltext;
     } catch (error) {
       if (error instanceof ZoteroApiError && error.status === 404) return null;
       throw error;
@@ -300,7 +303,7 @@ export class ZoteroClient {
 
   async getCollection(key: string): Promise<ZoteroCollection> {
     const { response } = await this.request(`${await this.prefix()}/collections/${key}`);
-    return (await response.json()) as ZoteroCollection;
+    return (await zoteroJson(response)) as ZoteroCollection;
   }
 
   async getTags(query: QueryParams = {}, max = 200): Promise<ZoteroPage<ZoteroTagEntry>> {
@@ -312,7 +315,7 @@ export class ZoteroClient {
     const { response } = await this.request('/items/new', {
       query: { itemType, linkMode },
     });
-    return (await response.json()) as ZoteroItemData;
+    return (await zoteroJson(response)) as ZoteroItemData;
   }
 
   /** Item keys changed since `version`, for incremental syncing. */
@@ -323,14 +326,14 @@ export class ZoteroClient {
       query: { since, format: 'versions', includeTrashed: 1 },
     });
     return {
-      versions: (await response.json()) as Record<string, number>,
+      versions: (await zoteroJson(response)) as Record<string, number>,
       library: lastModifiedVersion,
     };
   }
 
   async getDeleted(since: number): Promise<{ items: string[]; collections: string[] }> {
     const { response } = await this.request(`${await this.prefix()}/deleted`, { query: { since } });
-    const body = (await response.json()) as { items?: string[]; collections?: string[] };
+    const body = (await zoteroJson(response)) as { items?: string[]; collections?: string[] };
     return { items: body.items ?? [], collections: body.collections ?? [] };
   }
 
@@ -359,7 +362,7 @@ export class ZoteroClient {
         writeToken: crypto.randomUUID().replace(/-/g, ''),
         ifUnmodifiedSinceVersion: options.ifUnmodifiedSinceVersion,
       });
-      const result = (await response.json()) as ZoteroWriteResponse;
+      const result = (await zoteroJson(response)) as ZoteroWriteResponse;
       // Re-index into the caller's coordinate space so indexes stay meaningful
       // across batches.
       for (const [index, value] of Object.entries(result.success ?? {})) {
@@ -441,11 +444,11 @@ function buildQuery(params?: QueryParams): string {
   return encoded ? `?${encoded}` : '';
 }
 
-async function safeText(response: Response): Promise<string> {
+async function zoteroJson(response: Response): Promise<unknown> {
   try {
-    return await response.text();
+    return await response.json();
   } catch {
-    return '';
+    throw new Error('Zotero returned an invalid response.');
   }
 }
 

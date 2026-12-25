@@ -389,3 +389,66 @@ test('only trashes the duplicate after its child list is empty', async () => {
     }
   }
 });
+
+test('reports the outcome without echoing file download details', async () => {
+  const f = fixture(full, digest, (path) =>
+    path === '/paper.pdf' ? new Response('private sample', { status: 403 }) : undefined,
+  );
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_import_reference',
+      arguments: {
+        identifier: '10.1000/sample',
+        pdfUrl: 'https://cdn.example.org/paper.pdf?signature=sample',
+      },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.stringify(result.content)).toContain('Could not attach');
+    expect(JSON.stringify(result)).not.toContain('signature');
+  } finally {
+    await f.close();
+  }
+});
+test('limits batch errors to object numbers and status', async () => {
+  const f = fixture(full, digest, (_path, method) =>
+    method === 'POST'
+      ? jsonResponse({
+          success: {},
+          unchanged: {},
+          failed: { 0: { code: 400, message: 'private sample' } },
+        })
+      : undefined,
+  );
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_create_items',
+      arguments: { items: [{ itemType: 'book', title: 'private title' }] },
+    });
+    expect(JSON.stringify(result)).toContain('400');
+    expect(JSON.stringify(result)).not.toContain('private');
+  } finally {
+    await f.close();
+  }
+});
+
+test('service failures do not expose private diagnostics', async () => {
+  const f = fixture(full);
+  try {
+    await f.connect();
+    const fail = async () => {
+      throw new Error('private sample');
+    };
+    if (!f.context.semantic) throw new Error('Expected synthetic index');
+    f.context.semantic.query = fail;
+    f.context.semantic.ensure = fail;
+    for (const name of ['zotero_semantic_search', 'zotero_reindex']) {
+      const result = await f.client.callTool({ name, arguments: { query: 'sample' } });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('private sample');
+    }
+  } finally {
+    await f.close();
+  }
+});

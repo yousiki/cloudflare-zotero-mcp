@@ -98,7 +98,7 @@ export class AttachmentWriter {
     if (!attachmentKey) {
       const failure = response.failed['0'];
       throw new AttachmentError(
-        `Zotero refused to create the attachment item: ${failure?.message ?? JSON.stringify(response)}`,
+        `Zotero refused to create the attachment item (status ${Number(failure?.code) || 'unknown'}).`,
       );
     }
 
@@ -138,7 +138,7 @@ export class AttachmentWriter {
     if (!attachmentKey) {
       const failure = response.failed['0'];
       throw new AttachmentError(
-        `Zotero refused to create the attachment item: ${failure?.message ?? JSON.stringify(response)}`,
+        `Zotero refused to create the attachment item (status ${Number(failure?.code) || 'unknown'}).`,
       );
     }
 

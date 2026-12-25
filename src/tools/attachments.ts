@@ -1,10 +1,9 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { assertWritable, type ZoteroMcpContext } from '../context.js';
-import { guessContentType } from '../core/attachment/read.js';
+import { AttachmentError, guessContentType } from '../core/attachment/read.js';
 import { MAX_REMOTE_FILE_BYTES, openRemoteFile } from '../core/attachment/remote.js';
 import { DEFAULT_RENAME_TEMPLATE } from '../core/attachment/rename.js';
-import { truncate } from '../core/format/items.js';
 import { base64Decode } from '../core/http.js';
 import type { ZoteroItem } from '../core/zotero/types.js';
 import { objectKey, tagSchema, textResult } from './common.js';
@@ -176,7 +175,10 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
         replaceAttachmentKey: objectKey
           .optional()
           .describe("Replace this attachment's file instead of creating a new one."),
-        sourceUrl: z.url().optional().describe('Public URL of the file to fetch.'),
+        sourceUrl: z
+          .url()
+          .optional()
+          .describe('Public HTTPS URL to download. The link is not saved on the attachment.'),
         base64Data: z.string().optional().describe('File contents, base64 encoded.'),
         filename: z.string().optional().describe('Defaults to the URL basename.'),
         contentType: z.string().optional(),
@@ -214,7 +216,6 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
               contentType,
               data: upload.data,
               title: input.title,
-              url: input.sourceUrl,
               tags: input.tags,
               collections: input.collections,
             })
@@ -225,7 +226,6 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
               body: upload.body,
               byteLength: upload.byteLength,
               title: input.title,
-              url: input.sourceUrl,
               tags: input.tags,
               collections: input.collections,
             });
@@ -402,7 +402,10 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
               attachmentKey: attachment.key,
               from: current,
               to: proposed,
-              status: `failed: ${truncate(error instanceof Error ? error.message : String(error), 200)}`,
+              status:
+                error instanceof AttachmentError
+                  ? `failed: ${error.message}`
+                  : 'failed: check the attachment and its current version before retrying',
             });
           }
         }

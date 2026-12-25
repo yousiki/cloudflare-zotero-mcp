@@ -5,19 +5,18 @@ export class WebDavError extends Error {
   constructor(
     readonly status: number,
     readonly method: string,
-    readonly url: string,
-    body: string,
+    detail?: string,
   ) {
-    super(WebDavError.format(status, method, url, body));
+    super(WebDavError.format(status, method, detail));
     this.name = 'WebDavError';
   }
 
-  private static format(status: number, method: string, url: string, body: string): string {
+  private static format(status: number, method: string, detail?: string): string {
     const hint =
       status === 530
         ? ' Cloudflare 530 is Origin DNS. If WEBDAV_URL is an orange-cloud Tunnel hostname, grey-cloud it or set WEBDAV_RESOLVE_OVERRIDE to the tunnel origin.'
         : '';
-    return `WebDAV ${method} ${url} failed with ${status}${body ? `: ${body.slice(0, 300)}` : ''}${hint}`;
+    return `WebDAV ${method} failed with ${status}.${detail ? ` ${detail}` : ''}${hint}`;
   }
 }
 
@@ -73,13 +72,18 @@ export class WebDavClient {
     for (;;) {
       const headers = new Headers(init.headers);
       headers.set('Authorization', this.auth);
-      const requestInit: RequestInit = { ...init, headers };
+      const requestInit: RequestInit = { ...init, headers, redirect: 'manual' };
       if (this.resolveOverride) {
         (requestInit as RequestInit & { cf?: { resolveOverride: string } }).cf = {
           resolveOverride: this.resolveOverride,
         };
       }
-      const response = await this.limiter.run(() => this.doFetch(url, requestInit));
+      const response = await this.limiter.run(() =>
+        this.doFetch(url, requestInit).catch(() => {
+          throw new Error('WebDAV request failed. Check connectivity and try again.');
+        }),
+      );
+      if (!response.ok) await response.body?.cancel().catch(() => undefined);
 
       const retryable =
         retry &&
@@ -93,12 +97,7 @@ export class WebDavClient {
       }
 
       if (!response.ok && !allowedStatuses.includes(response.status)) {
-        throw new WebDavError(
-          response.status,
-          init.method,
-          url,
-          await response.text().catch(() => ''),
-        );
+        throw new WebDavError(response.status, init.method);
       }
       return response;
     }
@@ -133,7 +132,6 @@ export class WebDavClient {
       throw new WebDavError(
         413,
         'GET',
-        this.url(`${key}.zip`),
         `archive is ${declared} bytes, over the ${this.maxDownloadBytes} byte limit`,
       );
     }
@@ -143,7 +141,6 @@ export class WebDavClient {
       throw new WebDavError(
         413,
         'GET',
-        this.url(`${key}.zip`),
         `archive is ${buffer.byteLength} bytes, over the ${this.maxDownloadBytes} byte limit`,
       );
     }

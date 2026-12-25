@@ -438,14 +438,18 @@ async function semanticSearch(
   if (!context.semantic) return empty;
 
   const narrowed = isNarrowed(input);
-  const matches = await context.semantic.query(input.query, {
-    // Everything except `itemType` and `year` is enforced after the search, so
-    // ask for more candidates than the caller wants when a filter is in play.
-    topK: narrowed ? input.limit * FILTER_OVERSHOOT : input.limit,
-    itemType: input.itemType,
-    fromYear: input.fromYear,
-    toYear: input.toYear,
-  });
+  const matches = await context.semantic
+    .query(input.query, {
+      // Everything except `itemType` and `year` is enforced after the search, so
+      // ask for more candidates than the caller wants when a filter is in play.
+      topK: narrowed ? input.limit * FILTER_OVERSHOOT : input.limit,
+      itemType: input.itemType,
+      fromYear: input.fromYear,
+      toYear: input.toYear,
+    })
+    .catch(() => {
+      throw new Error('AI Search request failed. Retry later or use zotero_search.');
+    });
 
   if (matches.length === 0) {
     const indexed = await context.semantic

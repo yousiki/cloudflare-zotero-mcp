@@ -123,10 +123,7 @@ function registerCreateItems(server: McpServer, context: ZoteroMcpContext): void
       }
 
       const response = await context.zotero.writeObjects('items', payloads);
-      const summary = summarizeWrite(
-        response,
-        items.map((item) => ({ label: item.title ?? item.itemType })),
-      );
+      const summary = summarizeWrite(response);
 
       const lines = [
         `Created ${summary.created.length} item(s): ${summary.created.join(', ') || '(none)'}`,
@@ -288,11 +285,9 @@ function registerDeleteItems(server: McpServer, context: ZoteroMcpContext): void
         const deleted: string[] = [];
         for (const key of keys) {
           const item = await context.zotero.getItem(key);
-          await context.zotero.deleteItem(key, item.version).catch((error) => {
+          await context.zotero.deleteItem(key, item.version).catch(() => {
             throw new Error(
-              `Deleted ${deleted.length} of ${keys.length} item(s) before ${key} failed: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
+              `Deleted ${deleted.length} of ${keys.length} item(s) before ${key} failed. Check the current version before continuing.`,
             );
           });
           deleted.push(key);
@@ -309,10 +304,7 @@ function registerDeleteItems(server: McpServer, context: ZoteroMcpContext): void
         payloads.push({ key, version: item.version, deleted: 1 });
       }
       const response = await context.zotero.writeObjects('items', payloads);
-      const summary = summarizeWrite(
-        response,
-        keys.map((key) => ({ label: key })),
-      );
+      const summary = summarizeWrite(response);
       assertNoFailures(summary.failures, 'moving items to the trash');
 
       return textResult(`Moved ${keys.length} item(s) to the trash: ${keys.join(', ')}`, {

@@ -50,19 +50,18 @@ export const itemDetailSchema = itemSummarySchema.extend({
  * Zotero reports per-object outcomes instead of failing the whole request.
  * Collapse that into something a model can act on.
  */
-export function summarizeWrite(
-  response: {
-    success: Record<string, string>;
-    unchanged: Record<string, string>;
-    failed: Record<string, { code: number; message: string }>;
-  },
-  inputs: Array<{ label: string }>,
-): { created: string[]; unchanged: string[]; failures: string[] } {
+export function summarizeWrite(response: {
+  success: Record<string, string>;
+  unchanged: Record<string, string>;
+  failed: Record<string, { code: number; message: string }>;
+}): { created: string[]; unchanged: string[]; failures: string[] } {
   const created = Object.values(response.success ?? {});
   const unchanged = Object.values(response.unchanged ?? {});
   const failures = Object.entries(response.failed ?? {}).map(([index, failure]) => {
-    const label = inputs[Number(index)]?.label ?? `#${index}`;
-    return `${label}: ${failure.code} ${failure.message}`;
+    const position = Number(index);
+    const label =
+      Number.isSafeInteger(position) && position >= 0 ? `Object ${position + 1}` : 'Object';
+    return `${label}: ${Number(failure.code) || 'unknown status'}`;
   });
   return { created, unchanged, failures };
 }

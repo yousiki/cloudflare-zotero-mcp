@@ -149,7 +149,7 @@ export const authorizationHandler: ExportedHandler<Env> = {
  * to what we implement.
  *
  * A client that omits `scope` has not asked for read-only — it has asked for the
- * server's default (RFC 6749 `3.3). Treating that as read-only made every write
+ * server's default (RFC 6749 section 3.3). Treating that as read-only made every write
  * tool permanently unreachable for such clients, because the consent page only
  * offers what was requested: Claude Code sends no `scope`, so its tokens came
  * back `zotero:read` and nothing on the page could opt in. So an absent `scope`

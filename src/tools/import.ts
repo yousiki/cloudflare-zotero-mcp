@@ -45,11 +45,15 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       const detected = detectIdentifier(identifier);
       if (!detected) {
         throw new Error(
-          `"${identifier}" does not look like a DOI, arXiv id or ISBN. Create the item manually with zotero_create_items if it has no identifier.`,
+          'Provide a DOI, arXiv id or ISBN. Create the item manually with zotero_create_items if it has no identifier.',
         );
       }
 
-      const reference = await resolveReference(detected, { contactEmail: context.contactEmail });
+      const reference = await resolveReference(detected, {
+        contactEmail: context.contactEmail,
+      }).catch(() => {
+        throw new Error('Could not resolve the reference. Check its identifier and try again.');
+      });
       const existing = await findExisting(context, reference);
 
       if (existing.length > 0 && !allowDuplicate) {
@@ -85,7 +89,7 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       }
 
       const response = await context.zotero.writeObjects('items', [payload]);
-      const summary = summarizeWrite(response, [{ label: reference.title }]);
+      const summary = summarizeWrite(response);
       assertNoFailures(summary.failures, 'creating the imported item');
       const itemKey = summary.created[0] as string;
 
@@ -98,12 +102,10 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       if (attachPdf && candidatePdf) {
         try {
           attachmentKey = await attachPdfFrom(context, itemKey, candidatePdf);
-          lines.push(`Attached PDF from ${candidatePdf} as ${attachmentKey}`);
-        } catch (error) {
+          lines.push(`Attached PDF as ${attachmentKey}`);
+        } catch {
           lines.push(
-            `Could not attach the PDF from ${candidatePdf}: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            'Could not attach the PDF. Check the source and existing attachments before retrying.',
           );
         }
       } else if (attachPdf) {
@@ -157,7 +159,6 @@ async function attachPdfFrom(
     body: remote.stream,
     byteLength: remote.byteLength,
     title: 'Full Text PDF',
-    url,
   });
   return result.attachmentKey;
 }
