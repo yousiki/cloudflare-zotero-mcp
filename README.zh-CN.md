@@ -91,6 +91,12 @@ claude mcp add --transport http zotero https://zotero-mcp.example.com/mcp
 | `zotero_find_duplicates` | 查找并合并重复条目 |
 | `zotero_reindex` | 把变更条目提交到语义索引（异步） |
 
+只读操作使用 `zotero_read_attachment`。旧客户端需移除 `writeBackIndex` 参数。
+要更新 Zotero 全文索引，请单独调用 `zotero_index_attachment`。此写操作要求整份 PDF，不接受页码范围。
+
+替换或重命名附件前，请查看[大小限制和恢复方法](docs/deployment.zh-CN.md#webdav-写入的工作方式)。
+批量合并或永久删除中断时，请先核对返回的条目键和执行状态，再继续处理。
+
 资源：`zotero://item/{key}`、`zotero://attachment/{key}`（原始文件）、
 `zotero://collections`、`zotero://recent`。提示词：`literature-review`。
 

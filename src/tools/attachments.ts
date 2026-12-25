@@ -2,18 +2,17 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { assertWritable, type ZoteroMcpContext } from '../context.js';
 import { AttachmentError, guessContentType } from '../core/attachment/read.js';
-import { MAX_REMOTE_FILE_BYTES, openRemoteFile } from '../core/attachment/remote.js';
+import { openRemoteFile } from '../core/attachment/remote.js';
 import { DEFAULT_RENAME_TEMPLATE } from '../core/attachment/rename.js';
+import { type AttachmentWriteResult, MAX_REWRITE_BYTES } from '../core/attachment/write.js';
 import { base64Decode } from '../core/http.js';
+import { WebDavError } from '../core/webdav/client.js';
+import { AttachmentZipError } from '../core/webdav/zip.js';
 import type { ZoteroItem } from '../core/zotero/types.js';
 import { objectKey, tagSchema, textResult } from './common.js';
 
-/**
- * Cap for `base64Data` uploads. That payload is already in isolate memory
- * (and larger in JSON), so streaming cannot save it. URL fetches use
- * `MAX_REMOTE_FILE_BYTES` instead.
- */
-const MAX_UPLOAD_BYTES = 40 * 1024 * 1024;
+// A 4 MiB MCP request includes both the base64 and the JSON envelope.
+const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;
 
 export function registerAttachmentTools(server: McpServer, context: ZoteroMcpContext): void {
   registerRead(server, context);
@@ -31,7 +30,7 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
     {
       title: 'Read an attachment',
       description:
-        "Read the text of a PDF (or text) attachment. Accepts a parent item key and picks its PDF automatically. Whole-document reads use Zotero's own full-text index when available; page ranges always read the file from WebDAV.",
+        "Read the text of a PDF (or text) attachment. Accepts a parent item key and picks its PDF automatically. Whole-document reads use Zotero's own full-text index when available; page ranges always read the file from WebDAV. To update the full-text index, call zotero_index_attachment separately.",
       inputSchema: z.strictObject({
         itemKey: objectKey.describe('Parent item or attachment key.'),
         mode: z.enum(['text', 'outline', 'info']).default('text'),
@@ -203,11 +202,24 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
         replaceAttachmentKey: objectKey
           .optional()
           .describe("Replace this attachment's file instead of creating a new one."),
+        confirmRepair: z
+          .boolean()
+          .default(false)
+          .describe(
+            'Only with replaceAttachmentKey and explicit user confirmation. Re-upload a known good copy if the WebDAV file is missing or its checksum is missing or mismatched.',
+          ),
         sourceUrl: z
           .url()
           .optional()
-          .describe('Public HTTPS URL to download. The link is not saved on the attachment.'),
-        base64Data: z.string().optional().describe('File contents, base64 encoded.'),
+          .describe(
+            'Public URL fetched over HTTPS. Up to 95 MiB for new files or 8 MiB for replacements. The link is not saved.',
+          ),
+        base64Data: z
+          .string()
+          .optional()
+          .describe(
+            'Base64 file contents. Keep the entire MCP request under 4 MiB (less than 3 MiB decoded).',
+          ),
         filename: z.string().optional().describe('Defaults to the URL basename.'),
         contentType: z.string().optional(),
         title: z.string().optional(),
@@ -224,39 +236,46 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
     },
     async (input) => {
       assertWritable(context);
-      const upload = await resolveUpload(input);
-      const filename = input.filename ?? upload.filename;
-      const contentType = input.contentType ?? guessContentType(filename);
-
-      const result = input.replaceAttachmentKey
-        ? 'data' in upload
-          ? await context.writer.replace(input.replaceAttachmentKey, upload.data, filename)
-          : await context.writer.replaceFromStream(
-              input.replaceAttachmentKey,
-              upload.body,
-              filename,
-              upload.byteLength,
-            )
-        : 'data' in upload
-          ? await context.writer.create({
-              parentItemKey: input.parentItemKey,
-              filename,
-              contentType,
-              data: upload.data,
-              title: input.title,
-              tags: input.tags,
-              collections: input.collections,
-            })
-          : await context.writer.createFromStream({
-              parentItemKey: input.parentItemKey,
-              filename,
-              contentType,
-              body: upload.body,
-              byteLength: upload.byteLength,
-              title: input.title,
-              tags: input.tags,
-              collections: input.collections,
-            });
+      if (input.confirmRepair && !input.replaceAttachmentKey)
+        throw new Error('confirmRepair requires replaceAttachmentKey.');
+      if (!context.webdav) throw new AttachmentError('WebDAV is not configured.');
+      if (Boolean(input.sourceUrl) === Boolean(input.base64Data))
+        throw new Error('Provide exactly one of sourceUrl and base64Data.');
+      const key = input.replaceAttachmentKey;
+      const filename = input.filename ?? uploadFilename(input.sourceUrl);
+      const metadata = {
+        parentItemKey: input.parentItemKey,
+        filename,
+        contentType: input.contentType ?? guessContentType(filename),
+        title: input.title,
+        tags: input.tags,
+        collections: input.collections,
+      };
+      let result: AttachmentWriteResult;
+      if (input.sourceUrl) {
+        const url = input.sourceUrl;
+        if (key) {
+          result = await context.writer.replaceFromStream(
+            key,
+            () => openRemoteFile(url, { maxBytes: MAX_REWRITE_BYTES }),
+            filename,
+            undefined,
+            input.confirmRepair,
+          );
+        } else {
+          const remote = await openRemoteFile(url);
+          result = await context.writer.createFromStream({
+            ...metadata,
+            body: remote.stream,
+            byteLength: remote.byteLength,
+          });
+        }
+      } else {
+        const data = decodeUpload(input.base64Data as string);
+        result = key
+          ? await context.writer.replace(key, data, filename, input.confirmRepair)
+          : await context.writer.create({ ...metadata, data });
+      }
 
       return textResult(
         [
@@ -278,41 +297,31 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
   );
 }
 
-type ResolvedUpload =
-  | { data: Uint8Array; filename: string }
-  | { body: ReadableStream<Uint8Array>; byteLength?: number; filename: string };
-
-async function resolveUpload(input: {
-  sourceUrl?: string;
-  base64Data?: string;
-  filename?: string;
-}): Promise<ResolvedUpload> {
-  if (input.sourceUrl && input.base64Data) {
-    throw new Error('Provide either sourceUrl or base64Data, not both.');
-  }
-
-  if (input.base64Data) {
-    let data: Uint8Array;
+function uploadFilename(source?: string) {
+  if (source) {
     try {
-      data = base64Decode(input.base64Data.replace(/^data:[^;]+;base64,/, ''));
+      const name = decodeURIComponent(new URL(source).pathname.split('/').pop() ?? '');
+      if (name.includes('.')) return name;
     } catch {
-      throw new Error('base64Data is not valid base64.');
+      // A malformed escape in the path should not prevent downloading a file.
     }
-    if (data.length > MAX_UPLOAD_BYTES) {
-      throw new Error(`File is ${data.length} bytes, over the ${MAX_UPLOAD_BYTES} byte limit.`);
-    }
-    return { data, filename: input.filename ?? 'attachment.pdf' };
   }
+  return 'attachment.pdf';
+}
 
-  if (!input.sourceUrl) throw new Error('Provide sourceUrl or base64Data.');
-
-  const remote = await openRemoteFile(input.sourceUrl, { maxBytes: MAX_REMOTE_FILE_BYTES });
-  const fromUrl = decodeURIComponent(new URL(input.sourceUrl).pathname.split('/').pop() ?? '');
-  return {
-    body: remote.stream,
-    byteLength: remote.byteLength,
-    filename: input.filename ?? (fromUrl.includes('.') ? fromUrl : 'attachment.pdf'),
-  };
+function decodeUpload(value: string) {
+  const limit = MAX_UPLOAD_BYTES;
+  const encoded = value.replace(/^data:[^;]+;base64,/, '');
+  if (encoded.length > 4 * Math.ceil(limit / 3))
+    throw new Error(`Base64 file exceeds the ${limit} byte limit.`);
+  let data: Uint8Array;
+  try {
+    data = base64Decode(encoded);
+  } catch {
+    throw new Error('base64Data is not valid base64.');
+  }
+  if (data.length > limit) throw new Error(`File exceeds the ${limit} byte limit.`);
+  return data;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -354,7 +363,7 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
     {
       title: 'Rename attachments from item metadata',
       description:
-        "Rename stored attachments using Zotero's filename template. Runs as a dry run by default; set apply=true to write. Renaming rewrites the WebDAV archive, so it costs one download and one upload per file.",
+        "Rename stored attachments using Zotero's filename template. Runs as a dry run by default; set apply=true to write. Renaming rewrites one WebDAV archive per file. Limit 9 MiB per archive and 8 MiB for its file.",
       inputSchema: z.object({
         itemKeys: z.array(objectKey).max(50).optional().describe('Parent items to process.'),
         collectionKey: objectKey
@@ -431,7 +440,9 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
               from: current,
               to: proposed,
               status:
-                error instanceof AttachmentError
+                error instanceof AttachmentError ||
+                error instanceof AttachmentZipError ||
+                error instanceof WebDavError
                   ? `failed: ${error.message}`
                   : 'failed: check the attachment and its current version before retrying',
             });

@@ -275,17 +275,17 @@ export async function verifyCurrentAttachment(
   file: AttachmentFile,
 ): Promise<void> {
   const { attachment } = file;
-  if (
-    !file.singleFile ||
-    file.hashMismatch ||
-    !attachment.data.md5 ||
-    !Number.isInteger(attachment.version) ||
-    attachment.version < 1
-  ) {
+  if (!file.singleFile || file.hashMismatch || !attachment.data.md5) {
     throw new AttachmentError(
       'A single stored file with a matching checksum and version is required.',
     );
   }
+  await verifyAttachmentVersion(zotero, attachment);
+}
+
+export async function verifyAttachmentVersion(zotero: ZoteroClient, attachment: ZoteroItem) {
+  if (!Number.isInteger(attachment.version) || attachment.version < 1 || attachment.data.deleted)
+    throw new AttachmentError('A current attachment version is required.');
   const latest = await zotero.getItem(attachment.key);
   if (
     latest.key !== attachment.key ||

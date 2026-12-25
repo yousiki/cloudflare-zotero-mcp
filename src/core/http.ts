@@ -111,3 +111,36 @@ export function toHex(bytes: Uint8Array): string {
   for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
   return out;
 }
+
+/** Bound allocation even with absent or incorrect Content-Length. */
+export async function readBounded(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  tooLarge: () => Error,
+  declared?: number,
+): Promise<Uint8Array> {
+  const reader = body.getReader();
+  try {
+    if (declared !== undefined && declared > limit) throw tooLarge();
+    let data = new Uint8Array(declared ?? Math.min(limit, 64 * 1024));
+    let length = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return data.subarray(0, length);
+      const end = length + value.byteLength;
+      if (end > limit) throw tooLarge();
+      if (end > data.length) {
+        const next = new Uint8Array(Math.min(limit, Math.max(end, 2 * data.length)));
+        next.set(data);
+        data = next;
+      }
+      data.set(value, length);
+      length = end;
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}

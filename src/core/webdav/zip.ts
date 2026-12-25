@@ -24,8 +24,8 @@ export class AttachmentZipError extends Error {
 }
 
 export function zipAttachment(filename: string, data: Uint8Array): Uint8Array {
-  // Level 6 keeps CPU sane on large PDFs; PDFs are mostly incompressible anyway.
-  return zipSync({ [filename]: data }, { level: 6, mtime: new Date() });
+  // STORE keeps buffered writes replayable without allocating a deflate buffer.
+  return zipSync({ [filename]: data }, { level: 0, mtime: new Date() });
 }
 
 /**
@@ -37,19 +37,29 @@ export function zipAttachment(filename: string, data: Uint8Array): Uint8Array {
 export function unzipAttachment(
   zipped: Uint8Array,
   preferredFilename?: string,
+  maxExpandedBytes = Number.POSITIVE_INFINITY,
 ): UnzippedAttachment {
   let entries: Record<string, Uint8Array>;
   let files = 0;
+  let expanded = 0;
   try {
     // Count entries before fflate collapses duplicate names into one property.
     entries = unzipSync(zipped, {
-      filter: ({ name }) => {
+      filter: ({ name, originalSize, size, compression }) => {
         if (!name.endsWith('/') && name !== '.zotero-ft-cache' && name !== '.zotero-ft-info')
           files++;
-        return !isBookkeeping(name);
+        if (isBookkeeping(name)) return false;
+        // fflate allocates originalSize before inflating and copies size for STORE.
+        expanded += compression === 0 ? size : originalSize;
+        if (!Number.isSafeInteger(expanded) || expanded > maxExpandedBytes)
+          throw new AttachmentZipError(
+            `Expanded archive exceeds the ${maxExpandedBytes} byte limit.`,
+          );
+        return true;
       },
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof AttachmentZipError) throw error;
     throw new AttachmentZipError('Could not read the WebDAV zip.');
   }
 
@@ -79,9 +89,12 @@ export function zipStoredStream(
   filename: string,
   source: ReadableStream<Uint8Array>,
 ): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  const file = new ZipPassThrough(filename);
+  let zip: Zip;
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      const zip = new Zip((error, chunk, final) => {
+      zip = new Zip((error, chunk, final) => {
         if (error) {
           controller.error(error);
           return;
@@ -89,24 +102,20 @@ export function zipStoredStream(
         if (chunk.byteLength > 0) controller.enqueue(chunk);
         if (final) controller.close();
       });
-      const file = new ZipPassThrough(filename);
       zip.add(file);
-      const reader = source.getReader();
-      void (async () => {
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) {
-              file.push(new Uint8Array(0), true);
-              zip.end();
-              return;
-            }
-            file.push(value);
-          }
-        } catch (error) {
-          controller.error(error);
-        }
-      })();
+    },
+    async pull() {
+      const { done, value } = await reader.read();
+      if (done) {
+        file.push(new Uint8Array(0), true);
+        zip.end();
+      } else {
+        file.push(value);
+      }
+    },
+    cancel(reason) {
+      zip.terminate();
+      return reader.cancel(reason);
     },
   });
 }

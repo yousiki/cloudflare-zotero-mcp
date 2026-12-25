@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { assertWritable, type ZoteroMcpContext } from '../context.js';
+import { AttachmentError } from '../core/attachment/read.js';
 import { openRemotePdf } from '../core/attachment/remote.js';
 import { buildRenamedFilename } from '../core/attachment/rename.js';
 import { formatItemList } from '../core/format/items.js';
@@ -34,6 +35,7 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
         itemKey: z.string().optional(),
         existingKeys: z.array(z.string()),
         attachmentKey: z.string().nullable(),
+        attachmentWarning: z.string().optional(),
         source: z.string(),
         title: z.string(),
       }),
@@ -98,15 +100,18 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       ];
 
       let attachmentKey: string | null = null;
+      let attachmentWarning: string | undefined;
       const candidatePdf = pdfUrl ?? reference.pdfUrl;
       if (attachPdf && candidatePdf) {
         try {
           attachmentKey = await attachPdfFrom(context, itemKey, candidatePdf);
           lines.push(`Attached PDF as ${attachmentKey}`);
-        } catch {
-          lines.push(
-            'Could not attach the PDF. Check the source and existing attachments before retrying.',
-          );
+        } catch (error) {
+          attachmentWarning =
+            error instanceof AttachmentError
+              ? error.message
+              : 'Could not attach the PDF. Check the source and existing attachments before retrying.';
+          lines.push(attachmentWarning);
         }
       } else if (attachPdf) {
         lines.push('No open-access PDF was found. Supply pdfUrl if you have one.');
@@ -116,6 +121,7 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
         itemKey,
         existingKeys: existing.map((item) => item.key),
         attachmentKey,
+        attachmentWarning,
         source: reference.source,
         title: reference.title,
       });
@@ -143,18 +149,20 @@ async function attachPdfFrom(
   parentItemKey: string,
   url: string,
 ): Promise<string> {
-  const remote = await openRemotePdf(url);
+  if (!context.webdav) throw new AttachmentError('WebDAV is not configured.');
 
   // Name it through the same template the rename tool uses, reading the parent
   // back for Zotero's own `creatorSummary`. Hand-rolling the name here produced
   // files that `zotero_rename_attachments` then wanted to rename immediately:
   // no "et al.", no character sanitising, and a byte cap that could eat ".pdf".
   const parent = await context.zotero.getItem(parentItemKey);
+  const filename = buildRenamedFilename(parent.data, 'attachment.pdf', undefined, {
+    creatorSummary: parent.meta?.creatorSummary,
+  });
+  const remote = await openRemotePdf(url);
   const result = await context.writer.createFromStream({
     parentItemKey,
-    filename: buildRenamedFilename(parent.data, 'attachment.pdf', undefined, {
-      creatorSummary: parent.meta?.creatorSummary,
-    }),
+    filename,
     contentType: 'application/pdf',
     body: remote.stream,
     byteLength: remote.byteLength,

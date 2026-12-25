@@ -371,3 +371,134 @@ test('a failed conditional archive write stops before sidecar and metadata chang
   expect(dav.requests).toHaveLength(2);
   expect(zotero.requests.every((r) => r.method === 'GET')).toBe(true);
 });
+
+describe('archive write outcomes', () => {
+  const original = zipSync({ 'paper.pdf': PDF_BYTES, '.zotero-ft-info': new Uint8Array([1]) });
+  const other = zipAttachment('elsewhere.txt', new Uint8Array([1, 2]));
+  const item = attachmentItem({ md5: digest });
+  function fixture(mode: string) {
+    let current: Uint8Array = original;
+    let version = 1;
+    let puts = 0;
+    const calls: string[] = [];
+    const zotero = stubFetch([
+      route('GET', '/users/1/items/ATTA0001', () => jsonResponse(item)),
+      route(
+        'PATCH',
+        '/users/1/items/ATTA0001',
+        () => new Response(null, { status: mode === 'conflict' ? 412 : 204 }),
+      ),
+    ]);
+    const dav = stubFetch([
+      route('GET', '/zotero/ATTA0001.zip', () => {
+        calls.push('GET');
+        return new Response(current as BodyInit, { headers: { ETag: `"v${version}"` } });
+      }),
+      route('PUT', '/zotero/ATTA0001.prop', () => {
+        calls.push('prop');
+        return new Response(null, { status: mode === 'sidecar' ? 403 : 201 });
+      }),
+      route('PUT', '/zotero/ATTA0001.zip', (request) => {
+        calls.push(`PUT ${request.headers['if-match']}`);
+        if (request.headers['if-match'] !== `"v${version}"`)
+          return new Response(null, { status: 412 });
+        const body = request.binaryBody as Uint8Array;
+        if (++puts === 1 && !['sidecar', 'conflict'].includes(mode)) {
+          if (mode !== 'unchanged') {
+            version++;
+            current =
+              mode === 'concurrent' ? other : mode.startsWith('partial') ? body.slice(0, 10) : body;
+          }
+          if (mode === 'disconnect') throw new Error('connection lost');
+          return new Response(null, { status: 502 });
+        }
+        if (mode === 'partial-conflict') {
+          current = other;
+          return new Response(null, { status: 412 });
+        }
+        current = body;
+        version++;
+        return new Response(null, { status: 201 });
+      }),
+    ]);
+    const writer = new AttachmentWriter(
+      new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: zotero.fetch }),
+      new WebDavClient({
+        url: 'https://dav.example.org',
+        username: 'u',
+        password: 'p',
+        fetch: dav.fetch,
+        maxRetries: 1,
+      }),
+    );
+    return {
+      writer,
+      calls,
+      contents: () => current,
+      patches: () => zotero.requests.filter((r) => r.method === 'PATCH'),
+    };
+  }
+  for (const mode of ['complete', 'disconnect', 'unchanged']) {
+    test(`reconciles a ${mode} PUT before proceeding`, async () => {
+      const f = fixture(mode);
+      await f.writer.replace(item.key, new Uint8Array([2, 3]));
+      expect(f.calls).toEqual([
+        'GET',
+        'PUT "v1"',
+        'GET',
+        ...(mode === 'unchanged' ? ['PUT "v1"'] : []),
+        'prop',
+      ]);
+      expect(f.patches()).toHaveLength(1);
+      expect(unzipSync(f.contents())['paper.pdf']).toEqual(new Uint8Array([2, 3]));
+    });
+  }
+  test('restores the exact original archive after a short PUT with the new ETag', async () => {
+    const f = fixture('partial');
+    await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(/ATTA0001.*restored/i);
+    expect(f.calls).toEqual(['GET', 'PUT "v1"', 'GET', 'PUT "v2"']);
+    expect(f.contents()).toEqual(original as Uint8Array);
+    expect(f.patches()).toHaveLength(0);
+  });
+  for (const mode of ['concurrent', 'partial-conflict']) {
+    test(`preserves other content on ${mode}`, async () => {
+      const f = fixture(mode);
+      await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(/ATTA0001.*ZIP.*check/i);
+      expect(f.contents()).toEqual(other);
+      expect(f.patches()).toHaveLength(0);
+      expect(f.calls).not.toContain('prop');
+    });
+  }
+  test('reports a pending sidecar separately from the ZIP and record', async () => {
+    const f = fixture('sidecar');
+    await expect(f.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(
+      /ATTA0001.*ZIP uploaded.*\.prop.*403.*Zotero.*not attempted/i,
+    );
+    expect(f.patches()).toHaveLength(0);
+  });
+  test('reports a record conflict after both uploads without retrying', async () => {
+    const f = fixture('conflict');
+    await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(
+      /ATTA0001.*ZIP uploaded.*\.prop uploaded.*Zotero.*412/i,
+    );
+    expect(f.patches()).toHaveLength(1);
+  });
+  test('cancels an existing input stream on preflight failure', async () => {
+    let cancelled = false;
+    const writer = new AttachmentWriter(
+      new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: stubFetch([]).fetch }),
+      null,
+    );
+    await expect(
+      writer.replaceFromStream(
+        item.key,
+        new ReadableStream({
+          cancel() {
+            cancelled = true;
+          },
+        }),
+      ),
+    ).rejects.toThrow();
+    expect(cancelled).toBe(true);
+  });
+});

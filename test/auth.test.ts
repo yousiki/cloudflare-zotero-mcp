@@ -463,7 +463,7 @@ describe('worker token permissions', () => {
       );
       try {
         const { send, path, approve, token, verifier } = await register();
-        const authorization = path + '&scope=' + encodeURIComponent(scope);
+        const authorization = `${path}&scope=${encodeURIComponent(scope)}`;
         expect((await send(authorization)).status).toBe(200);
         const approved = await approve(authorization);
         expect(approved.status).toBe(303);

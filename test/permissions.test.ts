@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test';
+import { zipSync } from 'fflate';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { effectiveScopes, SCOPE_READ, SCOPE_WRITE } from '../src/context.js';
@@ -86,7 +87,7 @@ const read = [SCOPE_READ];
 function fixture(
   scopes: string[],
   md5: string | null = digest,
-  responseFor?: (path: string, method: string) => Response | undefined,
+  responseFor?: (path: string, method: string, headers: Headers) => Response | undefined,
 ) {
   const changes: string[] = [];
   const record = (key: string, itemType: string, data: Record<string, unknown> = {}) => ({
@@ -109,12 +110,16 @@ function fixture(
   const items = [...books, file, collection, record('NOTE0001', 'note')];
   const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(
     Object.assign(
-      async (input: RequestInfo | URL, init?: { method?: string }) => {
+      async (
+        input: RequestInfo | URL,
+        init?: { method?: string; headers?: HeadersInit; body?: BodyInit | null },
+      ) => {
         const url = new URL(String(input));
         const method = init?.method ?? 'GET';
         const path = url.pathname;
+        if (init?.body instanceof ReadableStream) await new Response(init.body).arrayBuffer();
         if (!['GET', 'HEAD'].includes(method)) changes.push(`${method} ${path}`);
-        const response = responseFor?.(path, method);
+        const response = responseFor?.(path, method, new Headers(init?.headers));
         if (response) return response;
         if (!['GET', 'HEAD'].includes(method)) {
           if (method === 'POST')
@@ -610,6 +615,189 @@ test('service failures do not expose private diagnostics', async () => {
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result)).not.toContain('private sample');
     }
+  } finally {
+    await f.close();
+  }
+});
+
+describe('replacing an attachment', () => {
+  const replaceAttachmentKey = itemKey;
+  const sourceUrl = 'https://cdn.example.org/source.pdf';
+  test('finishes preflight before opening the source', async () => {
+    const calls: string[] = [];
+    const f = fixture(full, 'different', (path) => {
+      calls.push(path);
+      if (path === '/source.pdf') return new Response(pdf);
+    });
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_put_attachment',
+        arguments: { sourceUrl, replaceAttachmentKey },
+      });
+      expect(result.isError).toBe(true);
+      expect(calls).not.toContain('/source.pdf');
+      expect(f.changes).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+  for (const source of ['interrupted', 'short', 'oversized', 'empty', 'partial response']) {
+    test(`keeps existing files on ${source} downloads`, async () => {
+      let cancelled = false;
+      const f = fixture(full, digest, (path) => {
+        if (path !== '/source.pdf') return;
+        if (source === 'short')
+          return new Response(pdf, { headers: { 'Content-Length': String(pdf.length + 1) } });
+        if (source === 'empty') return new Response(new Uint8Array());
+        if (source === 'partial response') return new Response(pdf, { status: 206 });
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(pdf);
+              if (source === 'interrupted') c.error(new Error('private URL'));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          {
+            headers:
+              source === 'oversized' ? { 'Content-Length': String(8 * 1024 * 1024 + 1) } : {},
+          },
+        );
+      });
+      try {
+        await f.connect();
+        const result = await f.client.callTool({
+          name: 'zotero_put_attachment',
+          arguments: { sourceUrl, replaceAttachmentKey },
+        });
+        expect(f.changes).toEqual([]);
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result)).not.toContain('private URL');
+        if (source === 'oversized') expect(cancelled).toBe(true);
+      } finally {
+        await f.close();
+      }
+    });
+  }
+  test('rechecks the item after downloading, including a URL with a malformed basename', async () => {
+    const calls: string[] = [];
+    const f = fixture(full, digest, (path) => {
+      calls.push(path);
+      if (path === '/bad%.pdf') return new Response(pdf);
+      if (path.endsWith(itemKey) && calls.includes('/bad%.pdf'))
+        return jsonResponse({ key: itemKey, version: 2, data: {} });
+    });
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_put_attachment',
+        arguments: { sourceUrl: 'https://cdn.example.org/bad%.pdf', replaceAttachmentKey },
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain('changed');
+      expect(calls.indexOf('/bad%.pdf')).toBeGreaterThan(1);
+      expect(f.changes).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+  for (const scenario of ['missing', 'mismatch', 'unrecorded', 'snapshot', 'weak']) {
+    test(`confirmed repair of ${scenario} files`, async () => {
+      const conditions: string[] = [];
+      const f = fixture(
+        full,
+        scenario === 'unrecorded' ? null : 'other',
+        (path, method, headers) => {
+          if (!path.endsWith('.zip')) return;
+          if (method === 'PUT') {
+            conditions.push(headers.get('If-Match') ?? headers.get('If-None-Match') ?? '');
+            return new Response(null, { status: 201 });
+          }
+          if (scenario === 'missing') return new Response(null, { status: 404 });
+          const bytes = scenario === 'snapshot' ? zipSync({ 'a.pdf': pdf, 'b.pdf': pdf }) : archive;
+          return new Response(bytes as BodyInit, {
+            headers: { ETag: scenario === 'weak' ? 'W/"1"' : '"1"' },
+          });
+        },
+      );
+      try {
+        await f.connect();
+        const put = (confirmRepair: boolean) =>
+          f.client.callTool({
+            name: 'zotero_put_attachment',
+            arguments: { base64Data: 'QQ==', replaceAttachmentKey, confirmRepair },
+          });
+        expect((await put(false)).isError).toBe(true);
+        expect(f.changes).toEqual([]);
+        const refused = ['snapshot', 'weak'].includes(scenario);
+        expect(Boolean((await put(true)).isError)).toBe(refused);
+        expect(conditions).toEqual(refused ? [] : [scenario === 'missing' ? '*' : '"1"']);
+      } finally {
+        await f.close();
+      }
+    });
+  }
+  test('reports a renamed archive even when the final record conflicts', async () => {
+    const f = fixture(full, digest, (_path, method) =>
+      method === 'PATCH' ? new Response(null, { status: 412 }) : undefined,
+    );
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_rename_attachments',
+        arguments: { itemKeys: [key], apply: true },
+      });
+      expect(JSON.stringify(result.structuredContent)).toMatch(
+        /FILE0001.*ZIP uploaded.*\.prop uploaded.*Zotero.*412/,
+      );
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+test('checks the imported parent before opening the PDF and reports sidecar progress', async () => {
+  const paths: string[] = [];
+  const f = fixture(full, digest, (path, method) => {
+    paths.push(path);
+    if (path === '/file.pdf') return new Response(pdf);
+    if (method === 'PUT' && path.endsWith('.prop')) return new Response(null, { status: 403 });
+  });
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_import_reference',
+      arguments: {
+        identifier: '10.1000/sample',
+        pdfUrl: 'https://cdn.example.org/file.pdf',
+      },
+    });
+    expect(paths.indexOf('/file.pdf')).toBeGreaterThan(paths.indexOf('/users/1/items/FILE0001'));
+    expect(result.structuredContent).toMatchObject({
+      attachmentWarning: expect.stringMatching(/FILE0001.*ZIP uploaded.*\.prop.*403/),
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+test('explains the preflight limit for oversized renames', async () => {
+  const f = fixture(full, digest, (path) =>
+    path.endsWith('.zip')
+      ? new Response(pdf, { headers: { 'content-length': String(9 * 1024 * 1024 + 1) } })
+      : undefined,
+  );
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_rename_attachments',
+      arguments: { itemKeys: [key], apply: true },
+    });
+    expect(JSON.stringify(result.structuredContent)).toContain('limit');
+    expect(f.changes).toHaveLength(0);
   } finally {
     await f.close();
   }

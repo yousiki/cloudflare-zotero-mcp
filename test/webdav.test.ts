@@ -160,3 +160,61 @@ describe('WebDavClient', () => {
     ]);
   });
 });
+
+test('stops an unbounded archive stream at the byte limit', async () => {
+  let cancelled = false;
+  let reads = 0;
+  const client = new WebDavClient({
+    url: 'https://dav.example.org',
+    ...creds,
+    maxDownloadBytes: 4,
+    fetch: async () =>
+      new Response(
+        new ReadableStream({
+          pull(c) {
+            if (++reads > 8) c.close();
+            else c.enqueue(new Uint8Array(3));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+      ),
+  });
+  await expect(client.getArchive('TEST0001')).rejects.toThrow(/limit/);
+  expect(cancelled).toBe(true);
+  expect(reads).toBeLessThan(5);
+});
+test('enforces the combined expanded byte limit before unpacking', () => {
+  const bytes = zipSync({ '1.pdf': new Uint8Array(50), '2.pdf': new Uint8Array(50) });
+  expect(() => unzipAttachment(bytes, undefined, 90)).toThrow(/limit/);
+});
+
+test('confirms a sidecar after an ambiguous PUT without repeating it', async () => {
+  const props = { mtime: 9000, hash: 'd41d8cd98f00b204e9800998ecf8427e' };
+  const dav = stubFetch([
+    route('PUT', '/zotero/FILE0001.prop', () => new Response(null, { status: 502 })),
+    route('GET', '/zotero/FILE0001.prop', () => new Response(renderProp(props))),
+  ]);
+  const client = new WebDavClient({
+    url: 'https://dav.example.org',
+    ...creds,
+    maxRetries: 0,
+    fetch: dav.fetch,
+  });
+  await client.putProp('FILE0001', props);
+  expect(dav.requests.map((r) => r.method)).toEqual(['PUT', 'GET']);
+});
+
+test('does not accept a truncated sidecar after a lost PUT response', async () => {
+  const props = { mtime: 9000, hash: 'd41d8cd98f00b204e9800998ecf8427e' };
+  const dav = stubFetch([
+    route('PUT', '/zotero/FILE0001.prop', () => {
+      throw new Error('lost response');
+    }),
+    route('GET', '/zotero/FILE0001.prop', () => new Response(renderProp(props).slice(0, -3))),
+  ]);
+  const client = new WebDavClient({ url: 'https://dav.example.org', ...creds, fetch: dav.fetch });
+  await expect(client.putProp('FILE0001', props)).rejects.toThrow();
+  expect(dav.requests.map((r) => r.method)).toEqual(['PUT', 'GET']);
+});

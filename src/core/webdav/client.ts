@@ -1,5 +1,26 @@
-import { basicAuthHeader, type FetchLike, Limiter, parseRetryAfter, sleep } from '../http.js';
+import {
+  basicAuthHeader,
+  type FetchLike,
+  Limiter,
+  parseRetryAfter,
+  readBounded,
+  sleep,
+} from '../http.js';
 import { type AttachmentProps, parseProp, renderProp } from './prop.js';
+
+export interface Archive {
+  bytes: Uint8Array;
+  etag?: string;
+}
+
+export class ArchiveWriteError extends Error {}
+
+// Allow for headers and Zotero's bookkeeping in addition to an 8 MiB file.
+export const MAX_REWRITE_ZIP_BYTES = 9 * 1024 * 1024;
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
 
 export class WebDavError extends Error {
   constructor(
@@ -123,43 +144,125 @@ export class WebDavClient {
     return (await this.getArchive(key))?.bytes ?? null;
   }
 
-  async getArchive(key: string): Promise<{ bytes: Uint8Array; etag?: string } | null> {
+  async getArchive(key: string, maxBytes = this.maxDownloadBytes): Promise<Archive | null> {
     const response = await this.send(this.url(`${key}.zip`), { method: 'GET' }, [404]);
     if (response.status === 404) return null;
-
-    const declared = Number(response.headers.get('Content-Length') ?? Number.NaN);
-    if (Number.isFinite(declared) && declared > this.maxDownloadBytes) {
-      throw new WebDavError(
-        413,
-        'GET',
-        `archive is ${declared} bytes, over the ${this.maxDownloadBytes} byte limit`,
-      );
+    if (response.status !== 200 || response.headers.has('Content-Range')) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new WebDavError(response.status, 'GET', 'Expected the entire archive.');
     }
 
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength > this.maxDownloadBytes) {
-      throw new WebDavError(
-        413,
-        'GET',
-        `archive is ${buffer.byteLength} bytes, over the ${this.maxDownloadBytes} byte limit`,
-      );
-    }
+    const limit = Math.min(maxBytes, this.maxDownloadBytes);
+    const size = Number(response.headers.get('Content-Length') ?? Number.NaN);
+    const declared =
+      !response.headers.has('Content-Encoding') && Number.isSafeInteger(size) && size >= 0
+        ? size
+        : undefined;
+    const bytes = response.body
+      ? await readBounded(
+          response.body,
+          limit,
+          () => new WebDavError(413, 'GET', `Archive exceeds the ${limit} byte limit.`),
+          declared,
+        )
+      : new Uint8Array();
+    if (declared !== undefined && declared !== bytes.length)
+      throw new WebDavError(502, 'GET', 'Incomplete archive download.');
     const tag = response.headers.get('ETag');
-    return { bytes: new Uint8Array(buffer), etag: tag && /^"[^"]*"$/.test(tag) ? tag : undefined };
+    return { bytes, etag: tag && /^"[^"]*"$/.test(tag) ? tag : undefined };
+  }
+
+  private async propText(key: string): Promise<string | null> {
+    const response = await this.send(this.url(`${key}.prop`), { method: 'GET' }, [404]);
+    if (response.status === 404 || !response.body) return null;
+    const bytes = await readBounded(response.body, 64 * 1024, () => new WebDavError(413, 'GET'));
+    return new TextDecoder().decode(bytes);
   }
 
   async getProp(key: string): Promise<AttachmentProps | null> {
-    const response = await this.send(this.url(`${key}.prop`), { method: 'GET' }, [404]);
-    if (response.status === 404) return null;
-    return parseProp(await response.text());
+    const xml = await this.propText(key);
+    return xml ? parseProp(xml) : null;
   }
 
-  async putZip(key: string, zipped: Uint8Array, etag?: string): Promise<void> {
-    await this.send(this.url(`${key}.zip`), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/zip', ...(etag ? { 'If-Match': etag } : {}) },
-      body: zipped as unknown as BodyInit,
-    });
+  /** A PUT may have taken effect even if the response was lost. Never replay
+   * it at the transport layer. Only retry once against the same revision. */
+  async putZip(key: string, zipped: Uint8Array, previous: Archive | null = null): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.writeZip(key, zipped, previous);
+        return;
+      } catch (error) {
+        if (error instanceof WebDavError && error.status < 500 && error.status !== 408) throw error;
+      }
+      const current = await this.observeZip(key);
+      if (current && sameBytes(current.bytes, zipped)) return;
+      const unchanged =
+        previous === null
+          ? current === null
+          : current &&
+            previous.etag &&
+            previous.etag === current.etag &&
+            sameBytes(current.bytes, previous.bytes);
+      if (unchanged) {
+        if (attempt === 0 && this.maxRetries > 0) continue;
+        throw new ArchiveWriteError(
+          'ZIP upload failed. The previous state was unchanged on recheck.',
+        );
+      }
+
+      // Only repair a missing destination or a short prefix of our own PUT.
+      // Require the observed strong ETag when overwriting. A different file
+      // may belong to another writer, even if our PUT also failed.
+      if (
+        previous &&
+        (current === null ||
+          (current.etag &&
+            current.bytes.length < zipped.length &&
+            sameBytes(current.bytes, zipped.subarray(0, current.bytes.length))))
+      ) {
+        try {
+          await this.writeZip(key, previous.bytes, current);
+        } catch {
+          const latest = await this.observeZip(key);
+          if (!latest || !sameBytes(latest.bytes, previous.bytes))
+            throw new ArchiveWriteError(
+              'ZIP may be incomplete. Could not confirm recovery. Check WebDAV before continuing.',
+            );
+        }
+        throw new ArchiveWriteError('ZIP upload failed. The previous ZIP was restored.');
+      }
+      throw new ArchiveWriteError(
+        'ZIP changed or may be incomplete. Check WebDAV before continuing.',
+      );
+    }
+  }
+
+  private async observeZip(key: string) {
+    try {
+      return await this.getArchive(key, MAX_REWRITE_ZIP_BYTES);
+    } catch (error) {
+      const hint = error instanceof WebDavError ? ` ${error.message}` : '';
+      throw new ArchiveWriteError(
+        `ZIP may be incomplete. Check WebDAV because the upload could not be verified.${hint}`,
+      );
+    }
+  }
+
+  private async writeZip(key: string, zipped: Uint8Array, previous: Archive | null) {
+    const headers: Record<string, string> = { 'Content-Type': 'application/zip' };
+    if (!previous) headers['If-None-Match'] = '*';
+    else if (previous.etag) headers['If-Match'] = previous.etag;
+    const response = await this.send(
+      this.url(`${key}.zip`),
+      {
+        method: 'PUT',
+        headers,
+        body: zipped as unknown as BodyInit,
+      },
+      [],
+      { retry: false },
+    );
+    await response.body?.cancel().catch(() => undefined);
   }
 
   /**
@@ -171,12 +274,13 @@ export class WebDavClient {
     key: string,
     body: ReadableStream<Uint8Array>,
     contentLength?: number,
-    etag?: string,
   ): Promise<void> {
-    const headers: Record<string, string> = { 'Content-Type': 'application/zip' };
-    if (etag) headers['If-Match'] = etag;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/zip',
+      'If-None-Match': '*',
+    };
     if (contentLength !== undefined) headers['Content-Length'] = String(contentLength);
-    await this.send(
+    const response = await this.send(
       this.url(`${key}.zip`),
       {
         method: 'PUT',
@@ -186,14 +290,28 @@ export class WebDavClient {
       [],
       { retry: false },
     );
+    await response.body?.cancel().catch(() => undefined);
   }
 
   async putProp(key: string, props: AttachmentProps): Promise<void> {
-    await this.send(this.url(`${key}.prop`), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'text/xml; charset=utf-8' },
-      body: renderProp(props),
-    });
+    const body = renderProp(props);
+    try {
+      const response = await this.send(
+        this.url(`${key}.prop`),
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'text/xml; charset=utf-8' },
+          body,
+        },
+        [],
+        { retry: false },
+      );
+      await response.body?.cancel().catch(() => undefined);
+    } catch (error) {
+      if (error instanceof WebDavError && error.status < 500 && error.status !== 408) throw error;
+      // A truncated XML file may already contain both values.
+      if ((await this.propText(key).catch(() => null)) !== body) throw error;
+    }
   }
 
   /** Removes both halves of the pair. Missing files are not an error. */

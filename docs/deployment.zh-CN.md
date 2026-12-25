@@ -108,16 +108,25 @@ Zotero 的 `POST /items/<key>/file` 上传流程是 Zotero File Storage 订阅�
 库，API 允许直接写入 `md5` 和 `mtime`，因此一次上传是：
 
 1. 创建附件条目——这一步分配 key，WebDAV 文件名由它构成。
-2. 向 WebDAV 流式 `PUT {key}.zip`（stored、不压缩）和 `PUT {key}.prop`（`<mtime>` + `<hash>`）。
-3. `PATCH` 条目，写入 `filename`、`md5` 和 `mtime`。
+2. 向 WebDAV 上传 `{key}.zip`（文件不压缩）和 `{key}.prop`（修改时间及校验值）。
+3. 更新条目的 `filename`、`md5` 和 `mtime`。
 
-顺序很重要：如果第 2 步失败，条目只是没有 hash，Zotero 把它理解为"尚未上传"而不是损坏的
-附件。读取则反向进行，并跳过 Zotero 打包进压缩档的簿记文件（`.zotero-ft-cache`、
-`.zotero-ft-info`）。
+新建附件时，URL 文件可流式上传至 95 MiB。下载只走 HTTPS，首个地址若为 HTTP 会先升级再请求。
+重定向和等待响应头共用 30 秒，读取正文时每次等待新数据的上限为 30 秒。
+`base64Data` 连同 JSON 等整个 MCP 请求须在 4 MiB 内，解码后的文件需小于 3 MiB。
 
-约 50–100 MB 的开放获取 PDF 会以流的方式穿过 Worker，isolate 里不会同时放下 PDF 和 zip。
-上限是 95 MB，这样 stored zip 仍低于 100 MB 的请求体限制。`base64Data` 上传仍是 40 MB，
-因为那段 payload 已经在内存里。
+**替换和重命名。** Worker 先核对条目和原 ZIP，再下载新文件。它保留原 ZIP 供恢复，
+等下载完成才开始覆盖。原 ZIP 最大 9 MiB，解压时跳过 Zotero Desktop 的缓存，正文只允许
+单个文件，最大 8 MiB。新文件最大 8 MiB。修复操作也遵守这些限制，较大文件请用 Zotero Desktop 处理。
+
+**中断和恢复。** ZIP、`.prop` 和 Zotero 记录分步写入。若中途停止，请按返回的附件键逐项核对。
+ZIP 写入结果不明时，Worker 会先回读，再判断能否重试或恢复原 ZIP。
+建议使用保留强 ETag 且支持条件写入的服务器。缺少强 ETag 时，常规替换和改名无法防止并发覆盖。
+
+文件缺失、校验值缺失或不符时，先核对条目并备好正确的副本。明确确认后，在
+`zotero_put_attachment` 同时传入 `replaceAttachmentKey` 和 `confirmRepair: true` 才能补传。
+原 ZIP 缺失时只允许新建。校验值无法确认且原文件存在时，必须有强 ETag。
+无法读取的压缩包或含多个文件的网页快照需要手动恢复。
 
 WebDAV PUT 上的 Cloudflare HTTP 530 是 Origin DNS。Worker `fetch` 打到橙云 Tunnel 主机名
 时经常 530，尤其开了 smart placement。WebDAV 继续通过 Tunnel 对公网开放，但把 DAV 主机名

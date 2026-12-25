@@ -34,6 +34,7 @@ function fileURL(value: string, base?: URL): URL {
   } catch {
     throw new RemoteFileError('Invalid file URL.');
   }
+  if (!base && target.protocol === 'http:' && !target.port) target.protocol = 'https:';
   const name = target.hostname.replace(/\.$/, '');
   // The URL parser canonicalizes numeric IPv4 spellings and brackets IPv6.
   if (
@@ -54,27 +55,36 @@ function fileURL(value: string, base?: URL): URL {
   return target;
 }
 
-async function download(url: string, doFetch: FetchLike): Promise<Response> {
+async function download(
+  url: string,
+  doFetch: FetchLike,
+  headerTimeoutMs: number,
+): Promise<Response> {
   let target = fileURL(url);
-  const signal = AbortSignal.timeout(30_000);
-  for (let hop = 0; hop <= 5; hop++) {
-    let response: Response;
-    try {
-      response = await doFetch(target.href, {
-        headers: { 'User-Agent': FETCH_UA },
-        redirect: 'manual',
-        signal,
-      });
-    } catch {
-      throw new RemoteFileError('File download failed. Check the source or try again later.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), headerTimeoutMs);
+  try {
+    for (let hop = 0; hop <= 5; hop++) {
+      let response: Response;
+      try {
+        response = await doFetch(target.href, {
+          headers: { 'User-Agent': FETCH_UA },
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } catch {
+        throw new RemoteFileError('File download failed. Check the source or try again later.');
+      }
+      if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+      await response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get('Location');
+      if (!location) throw new RemoteFileError('File redirect is missing its destination.');
+      target = fileURL(location, target);
     }
-    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
-    await response.body?.cancel().catch(() => undefined);
-    const location = response.headers.get('Location');
-    if (!location) throw new RemoteFileError('File redirect is missing its destination.');
-    target = fileURL(location, target);
+    throw new RemoteFileError('Too many file redirects.');
+  } finally {
+    clearTimeout(timer);
   }
-  throw new RemoteFileError('Too many file redirects.');
 }
 
 /**
@@ -83,12 +93,18 @@ async function download(url: string, doFetch: FetchLike): Promise<Response> {
  */
 export async function openRemoteFile(
   url: string,
-  options: { fetch?: FetchLike; maxBytes?: number; requirePdf?: boolean } = {},
+  options: {
+    fetch?: FetchLike;
+    maxBytes?: number;
+    requirePdf?: boolean;
+    headerTimeoutMs?: number;
+    idleTimeoutMs?: number;
+  } = {},
 ): Promise<OpenRemoteFile> {
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const maxBytes = options.maxBytes ?? MAX_REMOTE_FILE_BYTES;
-  const response = await download(url, doFetch);
-  if (!response.ok) {
+  const response = await download(url, doFetch, options.headerTimeoutMs ?? 30_000);
+  if (response.status !== 200 || response.headers.has('Content-Range')) {
     await response.body?.cancel().catch(() => undefined);
     throw new RemoteFileError(`the server returned ${response.status}`);
   }
@@ -97,36 +113,41 @@ export async function openRemoteFile(
   }
 
   const declared = Number(response.headers.get('Content-Length') ?? Number.NaN);
-  const byteLength = Number.isFinite(declared) && declared > 0 ? declared : undefined;
+  const byteLength =
+    !response.headers.has('Content-Encoding') && Number.isSafeInteger(declared) && declared >= 0
+      ? declared
+      : undefined;
   if (byteLength !== undefined && byteLength > maxBytes) {
     await response.body.cancel().catch(() => undefined);
     throw new RemoteFileError(`the file is ${byteLength} bytes, over the ${maxBytes} byte limit`);
   }
 
-  let stream: ReadableStream<Uint8Array> = response.body;
-  if (options.requirePdf) {
-    stream = await peekPdf(stream);
-  }
-  return { stream: limitBytes(stream, maxBytes), byteLength };
+  const stream = downloadBody(response.body, maxBytes, options.idleTimeoutMs ?? 30_000, byteLength);
+  return { stream: options.requirePdf ? await peekPdf(stream) : stream, byteLength };
 }
 
-export function hashAndCount(source: ReadableStream<Uint8Array>): {
-  stream: ReadableStream<Uint8Array>;
-  hasher: Md5Hasher;
-  bytes: () => number;
-} {
+/** Keep a cancellation handle independent of the request body's lock. */
+export function hashAndCount(source: ReadableStream<Uint8Array>) {
+  const reader = source.getReader();
   const hasher = new Md5Hasher();
   let seen = 0;
-  const stream = source.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        seen += chunk.byteLength;
-        hasher.update(chunk);
-        controller.enqueue(chunk);
-      },
-    }),
-  );
-  return { stream, hasher, bytes: () => seen };
+  let complete = false;
+  const cancel = () => reader.cancel().catch(() => undefined);
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        controller.close();
+        return;
+      }
+      seen += value.byteLength;
+      hasher.update(value);
+      controller.enqueue(value);
+    },
+    cancel,
+  });
+  return { stream, hasher, bytes: () => seen, complete: () => complete, cancel };
 }
 
 export function zipLengthFor(filename: string, dataLength: number | undefined): number | undefined {
@@ -168,21 +189,50 @@ async function peekPdf(body: ReadableStream<Uint8Array>): Promise<ReadableStream
   });
 }
 
-function limitBytes(
+/** Only time a pending source read. Backpressure from WebDAV is not a source stall. */
+function downloadBody(
   source: ReadableStream<Uint8Array>,
   maxBytes: number,
+  idleTimeoutMs: number,
+  declared?: number,
 ): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
   let seen = 0;
-  return source.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        seen += chunk.byteLength;
-        if (seen > maxBytes) {
-          throw new RemoteFileError(`the file is ${seen} bytes, over the ${maxBytes} byte limit`);
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let expired = false;
+        const timer = setTimeout(() => {
+          expired = true;
+          void reader.cancel().catch(() => undefined);
+        }, idleTimeoutMs);
+        try {
+          const { done, value } = await reader.read();
+          if (expired) throw new RemoteFileError('File download timed out waiting for data.');
+          if (done) {
+            if (!seen || (declared !== undefined && seen !== declared))
+              throw new RemoteFileError('Empty or incomplete file download.');
+            controller.close();
+            return;
+          }
+          seen += value.byteLength;
+          if (seen > maxBytes)
+            throw new RemoteFileError(`File exceeds the ${maxBytes} byte limit.`);
+          controller.enqueue(value);
+        } catch (error) {
+          await reader.cancel().catch(() => undefined);
+          throw error instanceof RemoteFileError
+            ? error
+            : new RemoteFileError('File download interrupted.');
+        } finally {
+          clearTimeout(timer);
         }
-        controller.enqueue(chunk);
       },
-    }),
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
   );
 }
 

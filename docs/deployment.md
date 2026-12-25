@@ -122,16 +122,31 @@ Zotero's `POST /items/<key>/file` upload flow is exclusive to Zotero File Storag
 libraries the API instead lets you write `md5` and `mtime` directly, so an upload is:
 
 1. Create the attachment item — that allocates the key the WebDAV filenames are built from.
-2. Stream `PUT {key}.zip` (the file, stored uncompressed) and `PUT {key}.prop` (`<mtime>` + `<hash>`) to WebDAV.
-3. `PATCH` the item with `filename`, `md5` and `mtime`.
+2. Upload `{key}.zip` (the uncompressed file) and `{key}.prop` (mtime and hash) to WebDAV.
+3. Patch the item with `filename`, `md5` and `mtime`.
 
-The order matters: if step 2 fails, the item is simply left without a hash, which Zotero reads
-as "not uploaded yet" rather than as a broken attachment. Reads go the other way and skip the
-bookkeeping entries (`.zotero-ft-cache`, `.zotero-ft-info`) that Zotero packs into the archive.
+New URL uploads stream up to 95 MiB. Downloads use HTTPS, upgrading an initial HTTP link
+before making any request. A 30-second deadline covers redirects and response headers.
+Each subsequent read has a 30-second idle timeout. For `base64Data` the entire MCP request
+must fit in 4 MiB, so the decoded file must be smaller than 3 MiB.
 
-OA PDFs of roughly 50–100 MB are streamed through the Worker: the isolate never holds the PDF
-and the zip at the same time. The cap is 95 MB so the stored zip still fits under the 100 MB
-request-body limit. `base64Data` uploads stay at 40 MB because that payload is already in memory.
+**Replacing and renaming.** The Worker checks the item and original ZIP before downloading
+a replacement. It keeps the original ZIP for recovery and finishes the download before
+writing. The original ZIP may be at most 9 MiB, with a single file up to 8 MiB after
+extraction. The replacement may be at most 8 MiB. Use Zotero Desktop for larger files.
+These limits also apply to repairs. Desktop bookkeeping entries are skipped on extraction.
+
+**Recovery.** Check the reported attachment key, ZIP, `.prop` and Zotero record if an
+operation stops partway through. These writes are separate. The Worker checks an uncertain
+ZIP write against WebDAV before retrying or trying to restore the old ZIP. Use a server
+that preserves strong ETags and honors conditional writes. Without a strong ETag, a regular
+replacement or rename cannot guard against a concurrent file change.
+
+After checking the item and securing a known good copy, explicitly set `confirmRepair: true`
+with `replaceAttachmentKey` in `zotero_put_attachment` to re-upload a missing file or one
+with a missing or mismatched checksum. Missing ZIPs use create-only writes. Replacing
+an existing file with an unverified checksum requires a strong ETag. Unreadable archives
+and multi-file snapshots require manual recovery.
 
 Cloudflare HTTP 530 on a WebDAV PUT is Origin DNS. A Worker `fetch` to an orange-cloud Tunnel
 hostname often 530s, especially with smart placement. Keep WebDAV public via Tunnel, but
