@@ -40,7 +40,7 @@ function registerNotes(server: McpServer, context: ZoteroMcpContext): void {
           .optional(),
         noteKey: z.string().optional(),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ action, itemKey, query, note, title, append, tags, raw, limit }) => {
       switch (action) {

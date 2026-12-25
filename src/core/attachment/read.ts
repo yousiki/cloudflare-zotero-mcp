@@ -136,7 +136,9 @@ export class AttachmentReader {
     const wantsWholeDocument = options.fromPage === undefined && options.toPage === undefined;
 
     // Zotero's own index is free and costs no CPU, but it has no page structure.
-    if (!options.forceFile && wantsWholeDocument) {
+    if (options.writeBackIndex && !wantsWholeDocument)
+      throw new AttachmentError('Index updates require the whole document.');
+    if (!options.writeBackIndex && !options.forceFile && wantsWholeDocument) {
       const indexed = await this.zotero.getFulltext(attachment.key);
       if (indexed?.content) {
         return {
@@ -151,7 +153,7 @@ export class AttachmentReader {
     const cacheKey = `text:${attachment.key}:${attachment.data.md5 ?? attachment.version}:${
       options.fromPage ?? 1
     }-${options.toPage ?? 'end'}:${options.maxPages ?? 'default'}`;
-    const cached = await this.cache?.get(cacheKey);
+    const cached = !options.writeBackIndex && (await this.cache?.get(cacheKey));
     if (cached) {
       return { ...(JSON.parse(cached) as AttachmentText), attachmentKey: attachment.key };
     }
@@ -159,19 +161,28 @@ export class AttachmentReader {
     const file = await this.download(attachment);
     const result = await this.extractText(file, options);
 
-    await this.cache?.put(cacheKey, JSON.stringify(result), 60 * 60 * 24 * 30);
-
-    if (options.writeBackIndex && wantsWholeDocument && result.text && result.totalPages) {
-      // Best effort: a failure here must not fail the read.
-      await this.zotero
-        .putFulltext(attachment.key, {
-          content: result.text,
-          indexedPages: result.pages?.length ?? result.totalPages,
-          totalPages: result.totalPages,
-        })
-        .catch(() => undefined);
+    if (options.writeBackIndex) {
+      if (
+        !attachment.data.md5 ||
+        file.hashMismatch ||
+        !result.text.trim() ||
+        !result.totalPages ||
+        result.truncated ||
+        result.pages?.length !== result.totalPages ||
+        !result.pages.every((page, i) => page === i + 1)
+      ) {
+        throw new AttachmentError(
+          'Only a complete PDF with a verified checksum can update the index.',
+        );
+      }
+      await verifyCurrentAttachment(this.zotero, file);
+      await this.zotero.putFulltext(attachment.key, {
+        content: result.text,
+        indexedPages: result.totalPages,
+        totalPages: result.totalPages,
+      });
     }
-
+    await this.cache?.put(cacheKey, JSON.stringify(result), 60 * 60 * 24 * 30);
     return result;
   }
 
@@ -252,4 +263,22 @@ function stripHtml(html: string): string {
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** Keep the version we downloaded. A later version cannot validate those bytes. */
+export async function verifyCurrentAttachment(
+  zotero: ZoteroClient,
+  file: AttachmentFile,
+): Promise<void> {
+  const { attachment } = file;
+  const latest = await zotero.getItem(attachment.key);
+  if (
+    latest.key !== attachment.key ||
+    latest.version !== attachment.version ||
+    latest.data.md5 !== attachment.data.md5 ||
+    latest.data.deleted ||
+    latest.data.itemType !== 'attachment'
+  ) {
+    throw new AttachmentError('Attachment changed. Read it again before writing.');
+  }
 }

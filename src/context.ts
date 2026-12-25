@@ -40,12 +40,17 @@ export interface ZoteroMcpContext {
 export class ScopeError extends Error {
   constructor(required: string) {
     super(
-      `This tool needs the "${required}" scope, which the current access token does not grant. Re-authorize and approve write access.`,
+      `This tool needs the "${required}" scope, which the current access token does not grant. Re-authorize with the required access.`,
     );
     this.name = 'ScopeError';
   }
 }
 
-export function assertWritable(context: ZoteroMcpContext): void {
+export function assertReadable(context: Pick<ZoteroMcpContext, 'scopes'>): void {
+  if (!context.scopes.includes(SCOPE_READ)) throw new ScopeError(SCOPE_READ);
+}
+
+export function assertWritable(context: Pick<ZoteroMcpContext, 'scopes'>): void {
+  assertReadable(context);
   if (!context.scopes.includes(SCOPE_WRITE)) throw new ScopeError(SCOPE_WRITE);
 }

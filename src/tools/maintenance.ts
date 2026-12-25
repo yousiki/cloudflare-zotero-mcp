@@ -50,7 +50,7 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
           ),
         message: z.string(),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ full, limit }) => {
       assertWritable(context);
@@ -127,7 +127,7 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ collectionKey, itemType, scanLimit, merge, mergeKeys }) => {
-      if (merge) assertWritable(context);
+      if (merge || mergeKeys) assertWritable(context);
 
       if (mergeKeys?.length) {
         const items = await Promise.all(mergeKeys.map((key) => context.zotero.getItem(key)));
@@ -265,6 +265,7 @@ async function mergeGroup(
   master: ZoteroItem,
   duplicates: ZoteroItem[],
 ): Promise<void> {
+  assertWritable(context);
   if (duplicates.length === 0) return;
 
   const libraryId = await context.zotero.resolveLibraryId();

@@ -169,7 +169,7 @@ function registerUpdateItem(server: McpServer, context: ZoteroMcpContext): void 
         updated: z.array(z.string()),
         skipped: z.array(z.string()),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
     async (input) => {
       assertWritable(context);

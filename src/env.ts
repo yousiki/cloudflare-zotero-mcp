@@ -1,7 +1,8 @@
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
-import type { ZoteroMcpContext } from './context.js';
+import { assertWritable, type ZoteroMcpContext } from './context.js';
 import { AttachmentReader, type TextCache } from './core/attachment/read.js';
 import { AttachmentWriter } from './core/attachment/write.js';
+import type { FetchLike } from './core/http.js';
 import {
   AiSearchSemanticIndex,
   DEFAULT_EMBEDDING_MODEL,
@@ -43,20 +44,22 @@ export class ConfigError extends Error {
   }
 }
 
-export function zoteroClient(env: Env): ZoteroClient {
+export function zoteroClient(env: Env, transport?: FetchLike): ZoteroClient {
   if (!env.ZOTERO_API_KEY) {
     throw new ConfigError('ZOTERO_API_KEY is not set. Run: wrangler secret put ZOTERO_API_KEY');
   }
   return new ZoteroClient({
+    fetch: transport,
     apiKey: env.ZOTERO_API_KEY,
     libraryId: env.ZOTERO_LIBRARY_ID || undefined,
     libraryType: env.ZOTERO_LIBRARY_TYPE === 'group' ? 'group' : 'user',
   });
 }
 
-export function webdavClient(env: Env): WebDavClient | null {
+export function webdavClient(env: Env, transport?: FetchLike): WebDavClient | null {
   if (!env.WEBDAV_URL || !env.WEBDAV_USERNAME || !env.WEBDAV_PASSWORD) return null;
   return new WebDavClient({
+    fetch: transport,
     url: env.WEBDAV_URL,
     username: env.WEBDAV_USERNAME,
     password: env.WEBDAV_PASSWORD,
@@ -83,8 +86,14 @@ export function textCache(env: Env): TextCache {
 }
 
 export function buildContext(env: Env, scopes: string[]): ZoteroMcpContext {
-  const zotero = zoteroClient(env);
-  const webdav = webdavClient(env);
+  // Keep the request's permissions at the common transport boundary too.
+  // The scheduled sync builds its own clients outside the MCP request.
+  const transport: FetchLike = (url, init) => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(init?.method ?? 'GET')) assertWritable({ scopes });
+    return fetch(url, init);
+  };
+  const zotero = zoteroClient(env, transport);
+  const webdav = webdavClient(env, transport);
   const store = textCache(env);
   return {
     zotero,

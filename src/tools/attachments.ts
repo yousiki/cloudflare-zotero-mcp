@@ -51,7 +51,7 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
         writeBackIndex: z
           .boolean()
           .default(false)
-          .describe("Upload the extracted text to Zotero's full-text index for other clients."),
+          .describe('Requires write access. Re-extract and upload only a complete, verified PDF.'),
       }),
       outputSchema: z.object({
         attachmentKey: z.string(),
@@ -66,9 +66,18 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
           .optional()
           .describe('Stored-file details, for mode "info".'),
       }),
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ itemKey, mode, fromPage, toPage, maxPages, forceFile, writeBackIndex }) => {
+      if (writeBackIndex) {
+        assertWritable(context);
+        if (mode !== 'text') throw new Error('Index updates require text mode.');
+      }
       if (mode === 'outline') {
         const { attachmentKey, outline } = await context.reader.readOutline(itemKey);
         const text =
@@ -181,7 +190,7 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
         bytes: z.number(),
         md5: z.string(),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async (input) => {
       assertWritable(context);
@@ -332,7 +341,7 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
           }),
         ),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
     async ({ itemKeys, collectionKey, template, apply, limit }) => {
       if (apply) assertWritable(context);
