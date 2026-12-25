@@ -54,7 +54,7 @@ export ZOTERO_MCP_DOMAIN=zotero-mcp.example.com
 mise exec -- bun run deploy
 
 # 3. Build the semantic index (the cron job would get there eventually).
-mise exec -- bun run scripts/get-token.ts "https://$ZOTERO_MCP_DOMAIN" --out .token
+mise exec -- bun run scripts/get-token.ts "https://$ZOTERO_MCP_DOMAIN" --write --out .token
 mise exec -- bun run scripts/reindex.ts "https://$ZOTERO_MCP_DOMAIN/mcp" "$(cat .token)" --full
 ```
 

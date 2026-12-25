@@ -1,8 +1,12 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
+import {
+  insufficientScope,
+  OAuthProvider,
+  type OAuthResourceContext,
+} from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { type AuthProps, authorizationHandler } from './auth/handler.js';
-import { ALL_SCOPES, SCOPE_READ } from './context.js';
+import { ALL_SCOPES, effectiveScopes, SCOPE_READ } from './context.js';
 import type { Env } from './env.js';
 import { buildContext, semanticIndex, syncBatchLimit, textCache, zoteroClient } from './env.js';
 import { syncSemanticIndex } from './jobs/index-sync.js';
@@ -14,14 +18,16 @@ import { createServer } from './server.js';
  */
 class ZoteroMcpApi extends WorkerEntrypoint<Env, AuthProps> {
   override async fetch(request: Request): Promise<Response> {
-    const props = this.ctx.props ?? { userId: 'owner', scopes: [SCOPE_READ] };
-    const scopes = props.scopes?.length ? props.scopes : [SCOPE_READ];
+    const { auth, props } = this.ctx as OAuthResourceContext<AuthProps>;
+    if (!auth) return new Response('Unauthorized', { status: 401 });
+    const scopes = effectiveScopes(auth.scope, props?.scopes);
+    if (!scopes.includes(SCOPE_READ)) return insufficientScope(auth, [SCOPE_READ]);
 
     const handler = createMcpHandler(() => createServer(buildContext(this.env, scopes)));
     return handler.fetch(request, {
       authInfo: {
         token: '',
-        clientId: props.userId,
+        clientId: auth.clientId ?? '',
         scopes,
       },
     });

@@ -32,6 +32,10 @@ export const authorizationHandler: ExportedHandler<Env> = {
     if (url.pathname === '/health') return healthPage(env);
     if (url.pathname !== '/authorize') return new Response('Not found', { status: 404 });
 
+    if (request.method === 'POST' && request.headers.get('Origin') !== url.origin) {
+      return htmlResponse(errorPage('Start a new sign-in from your client.'), 403);
+    }
+
     let oauthRequest: AuthRequest;
     try {
       oauthRequest = await env.OAUTH_PROVIDER.parseAuthRequest(request);
@@ -39,6 +43,12 @@ export const authorizationHandler: ExportedHandler<Env> = {
       return authorizationErrorResponse(error);
     }
 
+    if (!offeredScopes(oauthRequest).includes(SCOPE_READ)) {
+      return htmlResponse(
+        errorPage('This connection requires zotero:read. Request it from the client.'),
+        400,
+      );
+    }
     const client = await env.OAUTH_PROVIDER.lookupClient(oauthRequest.clientId);
     if (!client) {
       return htmlResponse(
@@ -56,6 +66,9 @@ export const authorizationHandler: ExportedHandler<Env> = {
 
     const form = await request.formData();
 
+    if (form.getAll('decision').length !== 1) {
+      return htmlResponse(errorPage('Choose whether to allow access.'), 400);
+    }
     // Cancelling needs no password: it only tells the client "no", which anyone
     // holding this URL could do by closing the tab.
     if (form.get('decision') === 'deny') {
@@ -63,6 +76,15 @@ export const authorizationHandler: ExportedHandler<Env> = {
         authorizationErrorRedirect(oauthRequest, 'access_denied', 'The user declined access.'),
         303,
       );
+    }
+
+    if (form.get('decision') !== 'approve') {
+      return htmlResponse(errorPage('Choose whether to allow access.'), 400);
+    }
+    const ticked = form.getAll('scope').map(String);
+    const granted = offeredScopes(oauthRequest).filter((scope) => ticked.includes(scope));
+    if (!granted.includes(SCOPE_READ)) {
+      return htmlResponse(errorPage('Read access is required. Cancel to decline access.'), 400);
     }
 
     if (!env.AUTH_PASSWORD) {
@@ -84,7 +106,6 @@ export const authorizationHandler: ExportedHandler<Env> = {
       );
     }
 
-    const ticked = form.getAll('scope').map(String);
     const password = String(form.get('password') ?? '');
     if (!(await constantTimeEqual(password, env.AUTH_PASSWORD))) {
       await env.CACHE_KV.put(attemptKey, String(attempts + 1), {
@@ -100,7 +121,6 @@ export const authorizationHandler: ExportedHandler<Env> = {
     }
     await env.CACHE_KV.delete(attemptKey);
 
-    const granted = grantedScopes(oauthRequest, ticked);
     // workers-oauth-provider 1.2+ rejects a userId containing ":" (it separates token parts).
     const userId = encodeURIComponent(env.AUTH_USERNAME || 'owner');
     const props: AuthProps = { userId, scopes: granted };
@@ -124,7 +144,7 @@ export const authorizationHandler: ExportedHandler<Env> = {
  * to what we implement.
  *
  * A client that omits `scope` has not asked for read-only — it has asked for the
- * server's default (RFC 6749 §3.3). Treating that as read-only made every write
+ * server's default (RFC 6749 `3.3). Treating that as read-only made every write
  * tool permanently unreachable for such clients, because the consent page only
  * offers what was requested: Claude Code sends no `scope`, so its tokens came
  * back `zotero:read` and nothing on the page could opt in. So an absent `scope`
@@ -133,15 +153,6 @@ export const authorizationHandler: ExportedHandler<Env> = {
 function offeredScopes(oauthRequest: AuthRequest): string[] {
   if (oauthRequest.scope.length === 0) return [...ALL_SCOPES];
   return oauthRequest.scope.filter((scope) => (ALL_SCOPES as readonly string[]).includes(scope));
-}
-
-/** Never grant more than is on offer, and never more than was ticked. */
-function grantedScopes(oauthRequest: AuthRequest, checked: string[]): string[] {
-  const offered = offeredScopes(oauthRequest);
-  // Every offered scope gets a checkbox, so nothing ticked means the operator
-  // unticked them all. Honour that as least privilege rather than as "default".
-  const chosen = offered.filter((scope) => checked.includes(scope));
-  return chosen.length > 0 ? chosen : [SCOPE_READ];
 }
 
 async function constantTimeEqual(a: string, b: string): Promise<boolean> {
@@ -188,7 +199,7 @@ function consentView(
     serverHost: url.host,
     redirectUri: oauthRequest.redirectUri,
     offered,
-    checked: ticked ?? offered,
+    checked: ticked ?? [SCOPE_READ],
     scopeOmitted: oauthRequest.scope.length === 0,
     error,
   };

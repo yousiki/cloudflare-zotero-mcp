@@ -1,4 +1,5 @@
 import { describe, expect, mock, test } from 'bun:test';
+import { effectiveScopes } from '../src/context.js';
 import type { Env } from '../src/env.js';
 
 // The OAuth provider package reaches for the workerd-only `cloudflare:workers`
@@ -64,12 +65,13 @@ const authorizeUrl =
   'https://zotero-mcp.example.com/authorize?response_type=code&client_id=client-123';
 
 function approvalRequest(password: string, scopes: string[] = ['zotero:read', 'zotero:write']) {
-  const form = new URLSearchParams({ password });
+  const form = new URLSearchParams({ password, decision: 'approve' });
   for (const scope of scopes) form.append('scope', scope);
   return new Request(authorizeUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: new URL(authorizeUrl).origin,
       'CF-Connecting-IP': '203.0.113.1',
     },
     body: form,
@@ -136,17 +138,19 @@ describe('authorization page', () => {
     } as unknown as Partial<Env>);
 
     const page = await (await handle(new Request(authorizeUrl), env)).text();
-    expect(page).toContain('value="zotero:write"');
+    expect(page).toContain('value="zotero:write">');
     expect(page).toContain('did not name the access it wants');
 
     await handle(approvalRequest('correct horse battery staple'), env);
     expect(granted.scope).toEqual(['zotero:read', 'zotero:write']);
   });
 
-  test('unticking everything yields read-only, not the default', async () => {
+  test('requires read consent', async () => {
     const { env, granted } = fakeEnv();
-    await handle(approvalRequest('correct horse battery staple', []), env);
-    expect(granted.scope).toEqual(['zotero:read']);
+    for (const checked of [[], ['zotero:write']]) {
+      expect((await handle(approvalRequest(env.AUTH_PASSWORD, checked), env)).status).toBe(400);
+      expect(granted.scope).toBeUndefined();
+    }
   });
 
   test('never grants a scope the client did not request', async () => {
@@ -197,7 +201,10 @@ describe('authorization page', () => {
     const response = await handle(
       new Request(authorizeUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          Origin: new URL(authorizeUrl).origin,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
         body: form,
       }),
       env,
@@ -246,5 +253,71 @@ describe('authorization page', () => {
     expect(response.status).toBe(200);
     expect(body).toContain('"authPassword":true');
     expect(body).not.toContain('correct horse battery staple');
+  });
+});
+
+describe('consent choices', () => {
+  test('offers the requested scopes and defaults to reading for both registration methods', async () => {
+    for (const clientId of ['client-123', 'https://client.example.org/client.json']) {
+      for (const scope of [['zotero:read'], AUTH_REQUEST.scope, [], ['zotero:write']]) {
+        const { env, granted } = fakeEnv();
+        Object.assign(env.OAUTH_PROVIDER, {
+          parseAuthRequest: async () => ({ ...AUTH_REQUEST, clientId, scope }),
+        });
+        const response = await handle(new Request(authorizeUrl), env);
+        const html = await response.text();
+        if (scope.length && !scope.includes('zotero:read')) {
+          expect(response.status).toBe(400);
+          await handle(approvalRequest(env.AUTH_PASSWORD), env);
+          expect(granted.scope).toBeUndefined();
+          continue;
+        }
+        expect(html).toContain('value="zotero:read" checked');
+        expect(html).not.toContain('value="zotero:write" checked');
+        expect(html.includes('value="zotero:write"')).toBe(scope.length !== 1);
+        await handle(approvalRequest(env.AUTH_PASSWORD), env);
+        expect(granted.scope).toEqual(scope.length === 1 ? scope : AUTH_REQUEST.scope);
+      }
+    }
+  });
+  test('requires an explicit decision on a same-origin form', async () => {
+    for (const [origin, decision] of [
+      ['', 'approve'],
+      ['null', 'approve'],
+      ['https://other.example.org', 'approve'],
+      [new URL(authorizeUrl).origin, ''],
+      [new URL(authorizeUrl).origin, 'other'],
+    ] as const) {
+      const { env, granted } = fakeEnv();
+      const response = await handle(
+        new Request(authorizeUrl, {
+          method: 'POST',
+          headers: origin ? { Origin: origin } : {},
+          body: new URLSearchParams({
+            password: env.AUTH_PASSWORD,
+            scope: 'zotero:read',
+            decision,
+          }),
+        }),
+        env,
+      );
+      expect(response.status).toBe(decision === 'approve' ? 403 : 400);
+      expect(granted.scope).toBeUndefined();
+    }
+  });
+});
+
+describe('resource permissions', () => {
+  test('uses the token scope and limits older grants to known rights', async () => {
+    const read = ['zotero:read'];
+    const full = [...read, 'zotero:write'];
+    expect(effectiveScopes(full, full)).toEqual(full);
+    expect(effectiveScopes(read, full)).toEqual(read);
+    expect(effectiveScopes(full, read)).toEqual(read);
+    expect(effectiveScopes(full, undefined)).toEqual(read);
+    expect(effectiveScopes(full, [])).toEqual(read);
+    expect(effectiveScopes([], full)).toEqual([]);
+    expect(effectiveScopes(['zotero:write'], full)).toEqual([]);
+    expect(effectiveScopes(undefined, full)).toEqual([]);
   });
 });

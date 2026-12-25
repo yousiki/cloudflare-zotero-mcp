@@ -8,6 +8,20 @@ export const SCOPE_READ = 'zotero:read';
 export const SCOPE_WRITE = 'zotero:write';
 export const ALL_SCOPES = [SCOPE_READ, SCOPE_WRITE] as const;
 
+/** The provider can narrow a grant at exchange or refresh. Only explicit agreement permits writes. */
+export function effectiveScopes(
+  token: string[] | undefined,
+  grant: string[] | undefined,
+): string[] {
+  if (!Array.isArray(token) || !token.includes(SCOPE_READ)) return [];
+  if (
+    Array.isArray(grant) &&
+    ALL_SCOPES.every((scope) => grant.includes(scope) && token.includes(scope))
+  )
+    return [...ALL_SCOPES];
+  return [SCOPE_READ];
+}
+
 /** Everything a tool handler needs, assembled once per request. */
 export interface ZoteroMcpContext {
   zotero: ZoteroClient;

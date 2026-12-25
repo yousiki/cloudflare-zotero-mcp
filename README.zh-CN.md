@@ -52,7 +52,7 @@ export ZOTERO_MCP_DOMAIN=zotero-mcp.example.com
 bun run deploy
 
 # 3. 构建语义索引（cron 任务最终也会完成，这里是立即完成）。
-bun run scripts/get-token.ts "https://$ZOTERO_MCP_DOMAIN" --out .token
+bun run scripts/get-token.ts "https://$ZOTERO_MCP_DOMAIN" --write --out .token
 bun run scripts/reindex.ts "https://$ZOTERO_MCP_DOMAIN/mcp" "$(cat .token)" --full
 ```
 
