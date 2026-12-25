@@ -80,7 +80,11 @@ function providerFor(request: Request): OAuthProvider<Env> {
 /** Validate the deployment before using its host for discovery or token audiences. */
 function acceptsOrigin(request: Request, domain?: string): boolean {
   const url = new URL(request.url);
-  if (request.headers.get('Host')?.toLowerCase() !== url.host) return false;
+  const host = request.headers.get('Host')?.toLowerCase();
+  // URL drops an explicit default port. Compare literal authorities so that
+  // paths, credentials or other URL syntax are never accepted as Host.
+  const defaultPort = url.protocol === 'https:' ? '443' : '80';
+  if (host !== url.host && (url.port || host !== `${url.hostname}:${defaultPort}`)) return false;
   if (domain) {
     if (url.origin !== `https://${domain.toLowerCase()}`) return false;
   } else if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {

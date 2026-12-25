@@ -129,8 +129,8 @@ export function consentPage(view: ConsentView): string {
           </div>
 
           <div class="actions">
-            <button type="submit" name="decision" value="deny" class="btn btn-ghost" formnovalidate>Cancel</button>
             <button type="submit" name="decision" value="approve" class="btn btn-primary">Allow access</button>
+            <button type="submit" name="decision" value="deny" class="btn btn-ghost" formnovalidate>Cancel</button>
           </div>
         </form>
 
