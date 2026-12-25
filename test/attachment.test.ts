@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { unzipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import { AttachmentError, AttachmentReader } from '../src/core/attachment/read.js';
 import { AttachmentWriter } from '../src/core/attachment/write.js';
 import { md5Hex } from '../src/core/http.js';
@@ -100,12 +100,21 @@ describe('AttachmentWriter.rename', () => {
   test('rewrites the archive so the entry carries the new filename', async () => {
     const zotero = stubFetch([
       route('GET', '/users/1/items/ATTA0001', () =>
-        jsonResponse(attachmentItem({ md5: 'stale', mtime: 1 })),
+        jsonResponse(attachmentItem({ md5: digest, mtime: 1 })),
       ),
       route('PATCH', '/users/1/items/ATTA0001', () => new Response(null, { status: 204 })),
     ]);
     let uploaded: Uint8Array | undefined;
     const dav = stubFetch([
+      route(
+        'GET',
+        '/zotero/ATTA0001.zip',
+        () =>
+          new Response(
+            zipSync({ 'paper.pdf': PDF_BYTES, '.zotero-ft-cache': PDF_BYTES }) as BodyInit,
+            { headers: { ETag: '"original"' } },
+          ),
+      ),
       {
         match: (r) => r.method === 'PUT' && r.url.endsWith('.zip'),
         respond: (r) => {
@@ -126,7 +135,11 @@ describe('AttachmentWriter.rename', () => {
       }),
     );
 
-    const result = await writer.rename('ATTA0001', 'Vaswani - 2017 - Attention.pdf', PDF_BYTES);
+    const result = await writer.rename(
+      attachmentItem({ md5: digest }),
+      'Vaswani - 2017 - Attention.pdf',
+    );
+    expect(dav.requests[1]?.headers['if-match']).toBe('"original"');
 
     expect(result.filename).toBe('Vaswani - 2017 - Attention.pdf');
     // The renamed file must be the zip entry name, not just the item metadata.
@@ -155,7 +168,7 @@ describe('AttachmentWriter.rename', () => {
       }),
     );
 
-    await writer.rename('ATTA0001', 'paper.pdf', PDF_BYTES);
+    await writer.rename(attachmentItem(), 'paper.pdf');
 
     expect(dav.requests).toHaveLength(0);
   });
@@ -275,4 +288,86 @@ describe('zipAttachment', () => {
     expect(Object.keys(entries)).toEqual(['paper.pdf']);
     expect(Array.from(entries['paper.pdf'] as Uint8Array)).toEqual(Array.from(PDF_BYTES));
   });
+});
+
+const digest = await md5Hex(PDF_BYTES);
+describe('stored attachment revisions', () => {
+  for (const [scenario, original, hasExtra, changed] of [
+    ['content changed', 'different', false, false],
+    ['checksum unavailable', null, false, false],
+    ['snapshot resources', digest, true, false],
+    ['newer revision', digest, false, true],
+  ] as const) {
+    test(scenario, async () => {
+      for (const operation of ['rename', 'replace', 'stream']) {
+        const attachment = attachmentItem({ md5: original });
+        let version = 5;
+        const zotero = stubFetch([
+          route('GET', '/users/1/items/ATTA0001', () => jsonResponse({ ...attachment, version })),
+          route('PATCH', '/users/1/items/ATTA0001', () => new Response(null, { status: 204 })),
+        ]);
+        const dav = stubFetch([
+          route('GET', '/zotero/ATTA0001.zip', () => {
+            if (changed) version++;
+            const bytes = zipSync({
+              'paper.pdf': PDF_BYTES,
+              ...(hasExtra ? { 'resources/figure.png': PDF_BYTES } : {}),
+            });
+            return new Response(bytes as BodyInit);
+          }),
+          route('PUT', '/zotero/', () => new Response(null, { status: 201 })),
+        ]);
+        const writer = new AttachmentWriter(
+          new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: zotero.fetch }),
+          new WebDavClient({
+            url: 'https://dav.example.org',
+            username: 'u',
+            password: 'p',
+            fetch: dav.fetch,
+          }),
+        );
+        const task =
+          operation === 'rename'
+            ? writer.rename(attachment, 'book.pdf')
+            : operation === 'replace'
+              ? writer.replace('ATTA0001', PDF_BYTES)
+              : writer.replaceFromStream('ATTA0001', new Blob([PDF_BYTES]).stream());
+        await expect(task).rejects.toThrow();
+        expect(
+          [...dav.requests, ...zotero.requests].filter((r) => r.method !== 'GET'),
+        ).toHaveLength(0);
+      }
+    });
+  }
+});
+
+test('a failed conditional archive write stops before sidecar and metadata changes', async () => {
+  const item = attachmentItem({ md5: digest });
+  const zotero = stubFetch([route('GET', '/users/1/items/ATTA0001', () => jsonResponse(item))]);
+  const dav = stubFetch([
+    route(
+      'GET',
+      '/zotero/ATTA0001.zip',
+      () =>
+        new Response(zipAttachment('paper.pdf', PDF_BYTES) as BodyInit, {
+          headers: { etag: '"v1"' },
+        }),
+    ),
+    route('PUT', '/zotero/ATTA0001.zip', () => new Response(null, { status: 412 })),
+  ]);
+  const writer = new AttachmentWriter(
+    new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: zotero.fetch }),
+    new WebDavClient({
+      url: 'https://dav.example.org',
+      username: 'u',
+      password: 'p',
+      fetch: dav.fetch,
+    }),
+  );
+  await expect(writer.replaceFromStream(item.key, new Blob([PDF_BYTES]).stream())).rejects.toThrow(
+    /412/,
+  );
+  expect(dav.requests[1]?.headers['if-match']).toBe('"v1"');
+  expect(dav.requests).toHaveLength(2);
+  expect(zotero.requests.every((r) => r.method === 'GET')).toBe(true);
 });

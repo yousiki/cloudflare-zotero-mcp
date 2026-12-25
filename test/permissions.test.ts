@@ -372,7 +372,7 @@ test('only trashes the duplicate after its child list is empty', async () => {
   for (const emptied of [true, false]) {
     let count = 0;
     const f = fixture(full, digest, (path) => {
-      if (path.endsWith(key + '/children') && ++count > 1 && emptied)
+      if (path.endsWith(`${key}/children`) && ++count > 1 && emptied)
         return jsonResponse([], { headers: { 'Total-Results': '0' } });
     });
     try {

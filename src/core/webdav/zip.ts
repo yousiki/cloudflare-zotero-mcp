@@ -13,6 +13,7 @@ const isBookkeeping = (name: string): boolean => {
 export interface UnzippedAttachment {
   filename: string;
   data: Uint8Array;
+  singleFile: boolean;
 }
 
 export class AttachmentZipError extends Error {
@@ -38,8 +39,16 @@ export function unzipAttachment(
   preferredFilename?: string,
 ): UnzippedAttachment {
   let entries: Record<string, Uint8Array>;
+  let files = 0;
   try {
-    entries = unzipSync(zipped);
+    // Count entries before fflate collapses duplicate names into one property.
+    entries = unzipSync(zipped, {
+      filter: ({ name }) => {
+        if (!name.endsWith('/') && name !== '.zotero-ft-cache' && name !== '.zotero-ft-info')
+          files++;
+        return !isBookkeeping(name);
+      },
+    });
   } catch (error) {
     throw new AttachmentZipError(
       `Could not read the WebDAV zip: ${error instanceof Error ? error.message : String(error)}`,
@@ -58,7 +67,7 @@ export function unzipAttachment(
     ? candidates.find(([name]) => (name.split('/').pop() ?? name) === preferredFilename)
     : undefined;
   const [filename, data] = exact ?? (candidates[0] as [string, Uint8Array]);
-  return { filename: filename.split('/').pop() ?? filename, data };
+  return { filename: filename.split('/').pop() ?? filename, data, singleFile: files === 1 };
 }
 
 /**

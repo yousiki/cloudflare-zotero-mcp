@@ -25,6 +25,8 @@ export interface AttachmentFile {
   data: Uint8Array;
   /** True when the file's MD5 disagrees with the Zotero item's recorded hash. */
   hashMismatch: boolean;
+  singleFile: boolean;
+  etag?: string;
 }
 
 export interface ReadTextOptions {
@@ -111,14 +113,14 @@ export class AttachmentReader {
       );
     }
 
-    const zipped = await this.webdav.getZip(attachment.key);
+    const zipped = await this.webdav.getArchive(attachment.key);
     if (!zipped) {
       throw new AttachmentError(
         `No file for attachment ${attachment.key} on WebDAV. Sync Zotero Desktop so it uploads the file, then retry.`,
       );
     }
 
-    const { filename, data } = unzipAttachment(zipped, attachment.data.filename);
+    const { filename, data, singleFile } = unzipAttachment(zipped.bytes, attachment.data.filename);
     const actualMd5 = await md5Hex(data);
     const expected = attachment.data.md5;
 
@@ -127,7 +129,9 @@ export class AttachmentReader {
       filename: attachment.data.filename ?? filename,
       contentType: attachment.data.contentType ?? guessContentType(filename),
       data,
-      hashMismatch: Boolean(expected) && expected !== actualMd5,
+      singleFile,
+      etag: zipped.etag,
+      hashMismatch: Boolean(expected) && expected?.toLowerCase() !== actualMd5,
     };
   }
 
@@ -163,8 +167,6 @@ export class AttachmentReader {
 
     if (options.writeBackIndex) {
       if (
-        !attachment.data.md5 ||
-        file.hashMismatch ||
         !result.text.trim() ||
         !result.totalPages ||
         result.truncated ||
@@ -271,11 +273,24 @@ export async function verifyCurrentAttachment(
   file: AttachmentFile,
 ): Promise<void> {
   const { attachment } = file;
+  if (
+    !file.singleFile ||
+    file.hashMismatch ||
+    !attachment.data.md5 ||
+    !Number.isInteger(attachment.version) ||
+    attachment.version < 1
+  ) {
+    throw new AttachmentError(
+      'A single stored file with a matching checksum and version is required.',
+    );
+  }
   const latest = await zotero.getItem(attachment.key);
   if (
     latest.key !== attachment.key ||
     latest.version !== attachment.version ||
     latest.data.md5 !== attachment.data.md5 ||
+    latest.data.linkMode !== attachment.data.linkMode ||
+    latest.data.filename !== attachment.data.filename ||
     latest.data.deleted ||
     latest.data.itemType !== 'attachment'
   ) {

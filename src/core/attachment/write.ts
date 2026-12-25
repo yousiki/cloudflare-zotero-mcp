@@ -3,7 +3,12 @@ import type { WebDavClient } from '../webdav/client.js';
 import { zipAttachment, zipStoredStream } from '../webdav/zip.js';
 import type { ZoteroClient } from '../zotero/client.js';
 import type { ZoteroItem, ZoteroTag } from '../zotero/types.js';
-import { AttachmentError, guessContentType } from './read.js';
+import {
+  AttachmentError,
+  AttachmentReader,
+  guessContentType,
+  verifyCurrentAttachment,
+} from './read.js';
 import { hashAndCount, zipLengthFor } from './remote.js';
 import { buildRenamedFilename, extensionOf, getValidFileName } from './rename.js';
 
@@ -149,6 +154,13 @@ export class AttachmentWriter {
     return { attachmentKey, filename, ...uploaded };
   }
 
+  private async verifiedSource(attachment: ZoteroItem) {
+    assertStoredFile(attachment);
+    const file = await new AttachmentReader(this.zotero, this.webdav).download(attachment);
+    await verifyCurrentAttachment(this.zotero, file);
+    return file;
+  }
+
   /** Swaps the bytes behind an existing attachment, keeping its item and key. */
   async replace(
     attachmentKey: string,
@@ -157,12 +169,12 @@ export class AttachmentWriter {
   ): Promise<AttachmentWriteResult> {
     const webdav = this.requireWebdav();
     const attachment = await this.zotero.getItem(attachmentKey);
-    assertStoredFile(attachment);
+    const { etag } = await this.verifiedSource(attachment);
 
     const targetName = getValidFileName(
       filename ?? attachment.data.filename ?? `${attachmentKey}.pdf`,
     );
-    const uploaded = await this.uploadFile(webdav, attachmentKey, targetName, data);
+    const uploaded = await this.uploadFile(webdav, attachmentKey, targetName, data, etag);
     await this.recordFile(attachmentKey, { filename: targetName, ...uploaded }, attachment.version);
 
     return { attachmentKey, filename: targetName, bytes: data.length, ...uploaded };
@@ -176,12 +188,19 @@ export class AttachmentWriter {
   ): Promise<AttachmentWriteResult> {
     const webdav = this.requireWebdav();
     const attachment = await this.zotero.getItem(attachmentKey);
-    assertStoredFile(attachment);
+    const { etag } = await this.verifiedSource(attachment);
 
     const targetName = getValidFileName(
       filename ?? attachment.data.filename ?? `${attachmentKey}.pdf`,
     );
-    const uploaded = await this.uploadStream(webdav, attachmentKey, targetName, body, byteLength);
+    const uploaded = await this.uploadStream(
+      webdav,
+      attachmentKey,
+      targetName,
+      body,
+      byteLength,
+      etag,
+    );
     await this.recordFile(attachmentKey, { filename: targetName, ...uploaded }, attachment.version);
 
     return { attachmentKey, filename: targetName, ...uploaded };
@@ -192,13 +211,12 @@ export class AttachmentWriter {
    * the archive has to be rewritten even though the bytes are unchanged.
    */
   async rename(
-    attachmentKey: string,
+    attachment: ZoteroItem,
     newFilename: string,
-    data: Uint8Array,
     options: { updateTitle?: boolean } = {},
   ): Promise<AttachmentWriteResult> {
     const webdav = this.requireWebdav();
-    const attachment = await this.zotero.getItem(attachmentKey);
+    const attachmentKey = attachment.key;
     assertStoredFile(attachment);
 
     const filename = getValidFileName(newFilename);
@@ -208,11 +226,12 @@ export class AttachmentWriter {
         filename,
         md5: attachment.data.md5 ?? '',
         mtime: attachment.data.mtime ?? 0,
-        bytes: data.length,
+        bytes: 0,
       };
     }
 
-    const uploaded = await this.uploadFile(webdav, attachmentKey, filename, data);
+    const { data, etag } = await this.verifiedSource(attachment);
+    const uploaded = await this.uploadFile(webdav, attachmentKey, filename, data, etag);
     const patch: Record<string, unknown> = { filename, md5: uploaded.md5, mtime: uploaded.mtime };
     if (options.updateTitle !== false) patch.title = filename;
     await this.zotero.patchItem(attachmentKey, patch, attachment.version);
@@ -255,10 +274,11 @@ export class AttachmentWriter {
     key: string,
     filename: string,
     data: Uint8Array,
+    etag?: string,
   ): Promise<{ md5: string; mtime: number }> {
     const md5 = await md5Hex(data);
     const mtime = Date.now();
-    await webdav.putZip(key, zipAttachment(filename, data));
+    await webdav.putZip(key, zipAttachment(filename, data), etag);
     await webdav.putProp(key, { mtime, hash: md5 });
     return { md5, mtime };
   }
@@ -269,10 +289,11 @@ export class AttachmentWriter {
     filename: string,
     body: ReadableStream<Uint8Array>,
     byteLength?: number,
+    etag?: string,
   ): Promise<{ md5: string; mtime: number; bytes: number }> {
     const counted = hashAndCount(body);
     const zipBody = zipStoredStream(filename, counted.stream);
-    await webdav.putZipStream(key, zipBody, zipLengthFor(filename, byteLength));
+    await webdav.putZipStream(key, zipBody, zipLengthFor(filename, byteLength), etag);
     const md5 = counted.hasher.digest();
     const mtime = Date.now();
     await webdav.putProp(key, { mtime, hash: md5 });

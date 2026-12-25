@@ -121,6 +121,10 @@ export class WebDavClient {
 
   /** Returns the raw zip bytes, or null when the attachment is not on the server. */
   async getZip(key: string): Promise<Uint8Array | null> {
+    return (await this.getArchive(key))?.bytes ?? null;
+  }
+
+  async getArchive(key: string): Promise<{ bytes: Uint8Array; etag?: string } | null> {
     const response = await this.send(this.url(`${key}.zip`), { method: 'GET' }, [404]);
     if (response.status === 404) return null;
 
@@ -143,7 +147,8 @@ export class WebDavClient {
         `archive is ${buffer.byteLength} bytes, over the ${this.maxDownloadBytes} byte limit`,
       );
     }
-    return new Uint8Array(buffer);
+    const tag = response.headers.get('ETag');
+    return { bytes: new Uint8Array(buffer), etag: tag && /^"[^"]*"$/.test(tag) ? tag : undefined };
   }
 
   async getProp(key: string): Promise<AttachmentProps | null> {
@@ -152,10 +157,10 @@ export class WebDavClient {
     return parseProp(await response.text());
   }
 
-  async putZip(key: string, zipped: Uint8Array): Promise<void> {
+  async putZip(key: string, zipped: Uint8Array, etag?: string): Promise<void> {
     await this.send(this.url(`${key}.zip`), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/zip' },
+      headers: { 'Content-Type': 'application/zip', ...(etag ? { 'If-Match': etag } : {}) },
       body: zipped as unknown as BodyInit,
     });
   }
@@ -169,8 +174,10 @@ export class WebDavClient {
     key: string,
     body: ReadableStream<Uint8Array>,
     contentLength?: number,
+    etag?: string,
   ): Promise<void> {
     const headers: Record<string, string> = { 'Content-Type': 'application/zip' };
+    if (etag) headers['If-Match'] = etag;
     if (contentLength !== undefined) headers['Content-Length'] = String(contentLength);
     await this.send(
       this.url(`${key}.zip`),

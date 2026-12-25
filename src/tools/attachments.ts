@@ -390,8 +390,7 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
           }
 
           try {
-            const file = await context.reader.download(attachment);
-            await context.writer.rename(attachment.key, proposed, file.data);
+            await context.writer.rename(attachment, proposed);
             planned.push({
               attachmentKey: attachment.key,
               from: current,
