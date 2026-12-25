@@ -129,10 +129,12 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
     async ({ collectionKey, itemType, scanLimit, merge, mergeKeys }) => {
       if (merge || mergeKeys) assertWritable(context);
 
-      if (mergeKeys?.length) {
-        const items = await Promise.all(mergeKeys.map((key) => context.zotero.getItem(key)));
+      if (mergeKeys) {
+        const keys = [...new Set(mergeKeys)];
+        if (keys.length < 2) throw new Error('Choose at least two distinct items to merge.');
+        const items = await Promise.all(keys.map((key) => context.zotero.getItem(key)));
         const [master, ...duplicates] = items as [ZoteroItem, ...ZoteroItem[]];
-        await mergeGroup(context, master, duplicates);
+        await mergeGroup(context, await planMerge(context, master, duplicates));
         return textResult(
           `Merged ${duplicates.length} item(s) into ${master.key}: ${duplicates
             .map((item) => item.key)
@@ -142,7 +144,7 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
             groups: [
               {
                 reason: 'explicit',
-                keys: mergeKeys,
+                keys,
                 titles: items.map((item) => String(item.data.title ?? '')),
                 merged: true,
               },
@@ -160,12 +162,14 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
       );
       const groups = groupDuplicates(candidates);
 
+      // Preflight all groups before the first write.
+      const plans: MergePlan[] = [];
       const report: Array<{ reason: string; keys: string[]; titles: string[]; merged: boolean }> =
         [];
       for (const group of groups) {
         const ordered = [...group.items].sort(byRichness);
         const [master, ...duplicates] = ordered as [ZoteroItem, ...ZoteroItem[]];
-        if (merge) await mergeGroup(context, master, duplicates);
+        if (merge) plans.push(await planMerge(context, master, duplicates));
         report.push({
           reason: group.reason,
           keys: ordered.map((item) => item.key),
@@ -173,6 +177,8 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
           merged: merge,
         });
       }
+
+      for (const plan of plans) await mergeGroup(context, plan);
 
       const lines =
         report.length === 0
@@ -260,15 +266,63 @@ function byRichness(a: ZoteroItem, b: ZoteroItem): number {
   return String(a.data.dateAdded ?? '').localeCompare(String(b.data.dateAdded ?? ''));
 }
 
-async function mergeGroup(
+interface MergePlan {
+  master: ZoteroItem;
+  duplicates: ZoteroItem[];
+  children: ZoteroItem[];
+}
+
+async function planMerge(
   context: ZoteroMcpContext,
   master: ZoteroItem,
   duplicates: ZoteroItem[],
+): Promise<MergePlan> {
+  assertWritable(context);
+  const items = [master, ...duplicates];
+  const seen = new Set(items.map((item) => item.key));
+  if (
+    !duplicates.length ||
+    seen.size !== items.length ||
+    items.some(
+      (item) =>
+        item.data.deleted ||
+        item.data.parentItem ||
+        CHILD_TYPES.has(item.data.itemType) ||
+        item.data.itemType === 'annotation' ||
+        item.library.type !== master.library.type ||
+        item.library.id !== master.library.id,
+    )
+  ) {
+    throw new Error('Merge distinct top-level library items only.');
+  }
+  const children: ZoteroItem[] = [];
+  for (const duplicate of duplicates) {
+    const listed = await context.zotero.getCompleteChildren(duplicate.key);
+    if (duplicate.meta?.numChildren !== undefined && duplicate.meta.numChildren !== listed.length) {
+      throw new Error('Child count changed. Check the library before merging.');
+    }
+    for (const child of listed) {
+      if (
+        seen.has(child.key) ||
+        child.data.deleted ||
+        child.data.parentItem !== duplicate.key ||
+        !CHILD_TYPES.has(child.data.itemType)
+      ) {
+        throw new Error('Cannot safely transfer every child. Merge in Zotero instead.');
+      }
+      seen.add(child.key);
+      children.push(child);
+    }
+  }
+  return { master, duplicates, children };
+}
+
+async function mergeGroup(
+  context: ZoteroMcpContext,
+  { master, duplicates, children }: MergePlan,
 ): Promise<void> {
   assertWritable(context);
-  if (duplicates.length === 0) return;
-
-  const libraryId = await context.zotero.resolveLibraryId();
+  const prefix = await context.zotero.prefix();
   const tags = new Map((master.data.tags ?? []).map((tag) => [tag.tag, tag]));
   const collections = new Set(master.data.collections ?? []);
   const replaces = new Set(toArray(master.data.relations?.['dc:replaces']));
@@ -276,13 +330,11 @@ async function mergeGroup(
   for (const duplicate of duplicates) {
     for (const tag of duplicate.data.tags ?? []) tags.set(tag.tag, tag);
     for (const collection of duplicate.data.collections ?? []) collections.add(collection);
-    replaces.add(`http://zotero.org/users/${libraryId}/items/${duplicate.key}`);
+    replaces.add(`http://zotero.org${prefix}/items/${duplicate.key}`);
+  }
 
-    // Re-parent children one at a time: each needs its own version guard.
-    for (const child of await context.zotero.getItemChildren(duplicate.key)) {
-      if (!CHILD_TYPES.has(String(child.data.itemType))) continue;
-      await context.zotero.patchItem(child.key, { parentItem: master.key }, child.version);
-    }
+  for (const child of children) {
+    await context.zotero.patchItem(child.key, { parentItem: master.key }, child.version);
   }
 
   await context.zotero.patchItem(
@@ -296,8 +348,10 @@ async function mergeGroup(
   );
 
   for (const duplicate of duplicates) {
-    const fresh = await context.zotero.getItem(duplicate.key);
-    await context.zotero.patchItem(duplicate.key, { deleted: 1 }, fresh.version);
+    if ((await context.zotero.getCompleteChildren(duplicate.key)).length) {
+      throw new Error('Children remain after transfer. Check the library before continuing.');
+    }
+    await context.zotero.patchItem(duplicate.key, { deleted: 1 }, duplicate.version);
   }
 }
 

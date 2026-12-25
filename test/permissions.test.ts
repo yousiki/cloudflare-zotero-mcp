@@ -83,7 +83,11 @@ const archive = zipAttachment('file.pdf', pdf);
 const full = [SCOPE_READ, SCOPE_WRITE];
 const read = [SCOPE_READ];
 
-function fixture(scopes: string[], md5: string | null = digest) {
+function fixture(
+  scopes: string[],
+  md5: string | null = digest,
+  responseFor?: (path: string, method: string) => Response | undefined,
+) {
   const changes: string[] = [];
   const record = (key: string, itemType: string, data: Record<string, unknown> = {}) => ({
     key,
@@ -109,8 +113,10 @@ function fixture(scopes: string[], md5: string | null = digest) {
         const url = new URL(String(input));
         const method = init?.method ?? 'GET';
         const path = url.pathname;
+        if (!['GET', 'HEAD'].includes(method)) changes.push(`${method} ${path}`);
+        const response = responseFor?.(path, method);
+        if (response) return response;
         if (!['GET', 'HEAD'].includes(method)) {
-          changes.push(`${method} ${path}`);
           if (method === 'POST')
             return jsonResponse({ success: { 0: itemKey }, unchanged: {}, failed: {} });
           return new Response(null, { status: 204 });
@@ -268,5 +274,118 @@ describe('index updates', () => {
         await f.close();
       }
     });
+  }
+});
+
+describe('item and file outcomes', () => {
+  test('checks the target type before attachment removal', async () => {
+    const f = fixture(full);
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_delete_attachment',
+        arguments: { attachmentKey: key },
+      });
+      expect(f.changes).toEqual([]);
+      expect(result.isError).toBe(true);
+    } finally {
+      await f.close();
+    }
+  });
+  test('distinguishes cleanup from item deletion', async () => {
+    const f = fixture(full, digest, (path, method) =>
+      method === 'DELETE' && path.endsWith('.prop')
+        ? new Response(null, { status: 403 })
+        : undefined,
+    );
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_delete_attachment',
+        arguments: { attachmentKey: itemKey },
+      });
+      expect(result.structuredContent).toMatchObject({
+        itemDeleted: true,
+        webdavCleanup: 'failed',
+      });
+      expect(JSON.stringify(result.content)).toContain('failed');
+    } finally {
+      await f.close();
+    }
+  });
+  test('requires distinct parent items and counts each input once', async () => {
+    const f = fixture(full);
+    try {
+      await f.connect();
+      for (const mergeKeys of [[], [key], [key, key], [key, itemKey]]) {
+        const result = await f.client.callTool({
+          name: 'zotero_find_duplicates',
+          arguments: { mergeKeys },
+        });
+        expect(result.isError).toBe(true);
+        expect(f.changes).toEqual([]);
+      }
+      const merged = await f.client.callTool({
+        name: 'zotero_find_duplicates',
+        arguments: { mergeKeys: [key, key, 'BOOK0002', 'BOOK0002'] },
+      });
+      expect(merged.structuredContent).toMatchObject({ scanned: 2 });
+      expect(f.changes).toEqual(['PATCH /users/1/items/BOOK0001', 'PATCH /users/1/items/BOOK0002']);
+    } finally {
+      await f.close();
+    }
+  });
+  test('checks every child list before moving any children', async () => {
+    for (const headers of [
+      { 'Total-Results': '101' },
+      {},
+      { 'Total-Results': '0', Link: '<https://example.org>; rel="next"' },
+    ] as HeadersInit[]) {
+      const f = fixture(full, digest, (path) =>
+        path.endsWith('BOOK0002/children')
+          ? jsonResponse([], { headers })
+          : path.endsWith('BOOK0003')
+            ? jsonResponse({
+                key: 'BOOK0003',
+                version: 1,
+                library: { type: 'user', id: 1 },
+                data: { itemType: 'book' },
+              })
+            : undefined,
+      );
+      try {
+        await f.connect();
+        const result = await f.client.callTool({
+          name: 'zotero_find_duplicates',
+          arguments: { mergeKeys: ['BOOK0003', key, 'BOOK0002'] },
+        });
+        expect(f.changes).toEqual([]);
+        expect(result.isError).toBe(true);
+      } finally {
+        await f.close();
+      }
+    }
+  });
+});
+
+test('only trashes the duplicate after its child list is empty', async () => {
+  for (const emptied of [true, false]) {
+    let count = 0;
+    const f = fixture(full, digest, (path) => {
+      if (path.endsWith(key + '/children') && ++count > 1 && emptied)
+        return jsonResponse([], { headers: { 'Total-Results': '0' } });
+    });
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_find_duplicates',
+        arguments: { mergeKeys: ['BOOK0002', key] },
+      });
+      expect(Boolean(result.isError)).toBe(!emptied);
+      expect(f.changes[0]).toBe('PATCH /users/1/items/FILE0001');
+      expect(f.changes.includes('PATCH /users/1/items/BOOK0001')).toBe(emptied);
+    } finally {
+      await f.close();
+    }
   }
 });

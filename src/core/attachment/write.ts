@@ -233,11 +233,20 @@ export class AttachmentWriter {
     return extensionOf(proposed) && proposed.startsWith('_.') ? null : proposed;
   }
 
-  async remove(attachmentKey: string): Promise<void> {
+  async remove(
+    attachmentKey: string,
+  ): Promise<'complete' | 'failed' | 'not-configured' | 'not-applicable'> {
     const attachment = await this.zotero.getItem(attachmentKey);
+    if (attachment.key !== attachmentKey || attachment.data.itemType !== 'attachment')
+      throw new AttachmentError('Choose an attachment to delete.');
     await this.zotero.deleteItem(attachmentKey, attachment.version);
-    if (this.webdav && attachment.data.linkMode?.startsWith('imported')) {
-      await this.webdav.remove(attachmentKey).catch(() => undefined);
+    if (!attachment.data.linkMode?.startsWith('imported')) return 'not-applicable';
+    if (!this.webdav) return 'not-configured';
+    try {
+      await this.webdav.remove(attachmentKey);
+      return 'complete';
+    } catch {
+      return 'failed';
     }
   }
 

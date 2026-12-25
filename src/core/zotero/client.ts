@@ -239,6 +239,28 @@ export class ZoteroClient {
     return page.items;
   }
 
+  /** A merge can only move a complete single page. Ordinary readers still accept partial pages. */
+  async getCompleteChildren(key: string): Promise<ZoteroItem[]> {
+    const { response, totalResults } = await this.request(
+      `${await this.prefix()}/items/${key}/children`,
+      {
+        query: { limit: MAX_PAGE_SIZE, includeTrashed: 1 },
+      },
+    );
+    const children = (await response.json()) as ZoteroItem[];
+    if (
+      !Array.isArray(children) ||
+      children.length !== totalResults ||
+      children.length > MAX_PAGE_SIZE ||
+      /rel\s*=\s*"?next\b/i.test(response.headers.get('Link') ?? '')
+    ) {
+      throw new Error(
+        `Cannot confirm all children of ${key} in one page. Merge in Zotero instead.`,
+      );
+    }
+    return children;
+  }
+
   /** Raw export formats (`bibtex`, `csljson`, `ris`, …). */
   async exportItems(keys: string[], format: string, style?: string): Promise<string> {
     const { response } = await this.request(`${await this.prefix()}/items`, {

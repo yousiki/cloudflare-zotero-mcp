@@ -296,15 +296,24 @@ function registerDelete(server: McpServer, context: ZoteroMcpContext): void {
       title: 'Delete an attachment',
       description: 'Delete an attachment item and remove its file pair from WebDAV.',
       inputSchema: z.object({ attachmentKey: objectKey }),
-      outputSchema: z.object({ attachmentKey: z.string() }),
+      outputSchema: z.object({
+        attachmentKey: z.string(),
+        itemDeleted: z.literal(true),
+        webdavCleanup: z.enum(['complete', 'failed', 'not-configured', 'not-applicable']),
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
     async ({ attachmentKey }) => {
       assertWritable(context);
-      await context.writer.remove(attachmentKey);
-      return textResult(`Deleted attachment ${attachmentKey} and its WebDAV files.`, {
-        attachmentKey,
-      });
+      const webdavCleanup = await context.writer.remove(attachmentKey);
+      const followUp =
+        webdavCleanup === 'failed' || webdavCleanup === 'not-configured'
+          ? ' Check the .zip and .prop files manually.'
+          : '';
+      return textResult(
+        `Deleted attachment item ${attachmentKey}. WebDAV cleanup: ${webdavCleanup}.${followUp}`,
+        { attachmentKey, itemDeleted: true, webdavCleanup },
+      );
     },
   );
 }
