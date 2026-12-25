@@ -271,7 +271,12 @@ function registerDeleteItems(server: McpServer, context: ZoteroMcpContext): void
           .default(false)
           .describe('true bypasses the trash and cannot be undone.'),
       }),
-      outputSchema: z.object({ deleted: z.array(z.string()), permanent: z.boolean() }),
+      outputSchema: z.object({
+        deleted: z.array(z.string()),
+        permanent: z.boolean(),
+        failed: z.string().optional(),
+        unattempted: z.array(z.string()).optional(),
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
     async ({ keys, permanent }) => {
@@ -283,14 +288,21 @@ function registerDeleteItems(server: McpServer, context: ZoteroMcpContext): void
         // unrelated write anywhere in the library — including the previous key
         // in this very loop — would 412 the rest.
         const deleted: string[] = [];
-        for (const key of keys) {
-          const item = await context.zotero.getItem(key);
-          await context.zotero.deleteItem(key, item.version).catch(() => {
-            throw new Error(
-              `Deleted ${deleted.length} of ${keys.length} item(s) before ${key} failed. Check the current version before continuing.`,
-            );
-          });
-          deleted.push(key);
+        for (const [i, key] of keys.entries()) {
+          try {
+            const item = await context.zotero.getItem(key);
+            await context.zotero.deleteItem(key, item.version);
+            deleted.push(key);
+          } catch {
+            const unattempted = keys.slice(i + 1);
+            return {
+              ...textResult(
+                `Permanently deleted: ${deleted.join(', ') || 'none'}. Failed to confirm deletion: ${key}. Not attempted: ${unattempted.join(', ') || 'none'}. Check the failed item before continuing.`,
+                { deleted, permanent: true, failed: key, unattempted },
+              ),
+              isError: true,
+            };
+          }
         }
         return textResult(`Permanently deleted ${deleted.length} item(s): ${deleted.join(', ')}`, {
           deleted,

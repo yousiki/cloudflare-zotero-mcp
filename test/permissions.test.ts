@@ -252,6 +252,144 @@ describe('library operations by authorization', () => {
   });
 });
 
+describe('batch progress', () => {
+  const record = (key: string, title: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    version: 1,
+    library: { type: 'user', id: 1 },
+    data: { key, itemType: 'book', title, ...extra },
+  });
+  const books = ['BOOK0001', 'BOOK0002', 'BOOK0003', 'BOOK0004', 'BOOK0005', 'BOOK0006'].map(
+    (id, i) => record(id, `Synthetic book ${Math.floor(i / 2)}`),
+  );
+  const children = (ids: string[], parentItem: string, deleted = false) =>
+    jsonResponse(
+      ids.map((id) => record(id, 'child', { itemType: 'note', parentItem, deleted })),
+      { headers: { 'Total-Results': String(ids.length) } },
+    );
+  for (const failure of ['GET', 'DELETE']) {
+    test(`lists permanent deletion outcomes on a failed ${failure}`, async () => {
+      const f = fixture(full, digest, (path, method) =>
+        path.endsWith('BOOK0002') && method === failure
+          ? new Response(null, { status: method === 'GET' ? 404 : 412 })
+          : undefined,
+      );
+      try {
+        await f.connect();
+        const result = await f.client.callTool({
+          name: 'zotero_delete_items',
+          arguments: {
+            keys: [key, 'BOOK0002', 'BOOK0003'],
+            permanent: true,
+          },
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          deleted: [key],
+          failed: 'BOOK0002',
+          unattempted: ['BOOK0003'],
+          permanent: true,
+        });
+        expect(JSON.stringify(result.content)).toMatch(/BOOK0001.*BOOK0002.*BOOK0003/);
+        expect(f.changes.some((c) => c.includes('BOOK0003'))).toBe(false);
+      } finally {
+        await f.close();
+      }
+    });
+  }
+  test('skips groups with trashed children and merges independent groups', async () => {
+    const f = fixture(full, digest, (path) => {
+      if (path.endsWith('/top')) return jsonResponse(books.slice(0, 4));
+      if (path.endsWith('BOOK0002/children')) return children(['NOTE0002'], 'BOOK0002', true);
+    });
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_find_duplicates',
+        arguments: { merge: true },
+      });
+      expect(result.structuredContent).toMatchObject({
+        groups: [
+          {
+            keys: [key, 'BOOK0002'],
+            status: 'skipped',
+            merged: false,
+            detail: expect.stringMatching(/BOOK0002.*trash/i),
+          },
+          { keys: ['BOOK0003', 'BOOK0004'], status: 'merged', merged: true, trashed: ['BOOK0004'] },
+        ],
+      });
+      expect(f.changes).toEqual(['PATCH /users/1/items/BOOK0003', 'PATCH /users/1/items/BOOK0004']);
+    } finally {
+      await f.close();
+    }
+  });
+  test('tracks a completed group, partial child transfer and unattempted group', async () => {
+    const f = fixture(full, digest, (path, method) => {
+      if (path.endsWith('/top')) return jsonResponse(books);
+      if (path.endsWith('BOOK0004/children'))
+        return children(['NOTE0002', 'NOTE0003', 'NOTE0004'], 'BOOK0004');
+      if (method === 'PATCH' && path.endsWith('NOTE0003'))
+        return new Response(null, { status: 412 });
+    });
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_find_duplicates',
+        arguments: { merge: true },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        groups: [
+          { status: 'merged', merged: true, trashed: ['BOOK0002'], masterUpdated: true },
+          {
+            status: 'failed',
+            merged: false,
+            movedChildren: ['NOTE0002'],
+            failedKey: 'NOTE0003',
+            masterUpdated: false,
+            unattempted: ['NOTE0004', 'BOOK0003', 'BOOK0004'],
+          },
+          { status: 'unattempted', merged: false, keys: ['BOOK0005', 'BOOK0006'] },
+        ],
+      });
+      expect(JSON.stringify(result.content)).toMatch(
+        /BOOK0002.*NOTE0002.*NOTE0003.*NOTE0004.*BOOK0005/,
+      );
+      expect(f.changes).toHaveLength(4);
+    } finally {
+      await f.close();
+    }
+  });
+  test('reports an explicit merge stopped after trashing one duplicate', async () => {
+    const f = fixture(full, digest, (path, method) => {
+      if (path.endsWith('BOOK0003'))
+        return method === 'GET' ? jsonResponse(books[2]) : new Response(null, { status: 412 });
+    });
+    try {
+      await f.connect();
+      const result = await f.client.callTool({
+        name: 'zotero_find_duplicates',
+        arguments: { mergeKeys: [key, 'BOOK0002', 'BOOK0003'] },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        groups: [
+          {
+            status: 'failed',
+            masterUpdated: true,
+            trashed: ['BOOK0002'],
+            failedKey: 'BOOK0003',
+            unattempted: [],
+          },
+        ],
+      });
+    } finally {
+      await f.close();
+    }
+  });
+});
+
 describe('index updates', () => {
   test('exposes a read-only PDF reader and a separate full-text update', async () => {
     const f = fixture(full);
