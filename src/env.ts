@@ -27,6 +27,7 @@ export interface Env {
   AUTH_PASSWORD: string;
 
   // Vars
+  ZOTERO_MCP_DOMAIN?: string;
   ZOTERO_LIBRARY_TYPE?: string;
   AUTH_USERNAME?: string;
   CONTACT_EMAIL?: string;

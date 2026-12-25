@@ -11,8 +11,12 @@ OAuth issuer 和 RFC 8707 token audience 都由请求到达的主机名派生，
 Origin 有效——这就是为什么 `workers_dev` 和预览 URL 被关闭，也是为什么主机名是一个部署时参数
 （`ZOTERO_MCP_DOMAIN`）而不是写在 `wrangler.jsonc` 里的值（wrangler 不会在其中展开环境变量）。
 
+部署脚本同时配置域名和必需的 Worker 变量 `ZOTERO_MCP_DOMAIN`。直接部署需传入
+`--var "ZOTERO_MCP_DOMAIN:$ZOTERO_MCP_DOMAIN"`，与公开主机名一致。只有本地回环地址
+可省略此变量。原生 MCP 客户端可以不带 Origin，浏览器 MCP 请求与授权表单须同源。
+
 不想拥有自己的域名？在 `wrangler.jsonc` 中设置 `"workers_dev": true`，用
-`bun x wrangler deploy` 部署，并全程使用 `https://zotero-mcp.<subdomain>.workers.dev`
+`bun x wrangler deploy --var "ZOTERO_MCP_DOMAIN:zotero-mcp.<subdomain>.workers.dev"` 部署，并全程使用 `https://zotero-mcp.<subdomain>.workers.dev`
 作为 Origin。两种方式只能启用其一。
 
 ## 资源自动创建
@@ -94,6 +98,9 @@ MCP 客户端通常会打开登录页，你输入 `AUTH_PASSWORD`，选择是否
 保存 token。对于只接受静态请求头的客户端，用 `bun run scripts/get-token.ts <origin> --out .token`
 签发 token，并作为 `Authorization: Bearer <token>` 发送。该脚本需要 TTY 来提示输入；在 CI 或
 agent 环境中，设置 `ZOTERO_MCP_PASSWORD` 或从 stdin 管道传入密码。
+
+读取为基础权限。需要写入时，在授权页主动勾选写权限，或给获取令牌的命令加上 `--write`
+（包括重建索引）。输出文件须使用新路径。旧令牌只保留明确授权的权限，补充权限需重新连接。
 
 ## WebDAV 写入的工作方式
 

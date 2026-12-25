@@ -43,7 +43,12 @@ export const authorizationHandler: ExportedHandler<Env> = {
       return authorizationErrorResponse(error);
     }
 
-    if (!offeredScopes(oauthRequest).includes(SCOPE_READ)) {
+    const requested = url.searchParams.getAll('scope');
+    if (
+      requested.length > 1 ||
+      (requested.length === 1 && !oauthRequest.scope.length) ||
+      !offeredScopes(oauthRequest).includes(SCOPE_READ)
+    ) {
       return htmlResponse(
         errorPage('This connection requires zotero:read. Request it from the client.'),
         400,
@@ -172,14 +177,10 @@ async function constantTimeEqual(a: string, b: string): Promise<boolean> {
 function authorizationErrorResponse(error: unknown): Response {
   if (!(error instanceof AuthorizationError)) throw error;
   if (!error.redirectUri) {
-    return htmlResponse(
-      errorPage(error.description ?? 'Invalid authorization request.', 'Cannot connect'),
-      400,
-    );
+    return htmlResponse(errorPage('Invalid authorization request.', 'Cannot connect'), 400);
   }
   const redirect = new URL(error.redirectUri);
   redirect.searchParams.set('error', error.code);
-  if (error.description) redirect.searchParams.set('error_description', error.description);
   if (error.state) redirect.searchParams.set('state', error.state);
   if (error.issuer) redirect.searchParams.set('iss', error.issuer);
   return Response.redirect(redirect.toString(), 303);

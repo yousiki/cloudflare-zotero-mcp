@@ -321,3 +321,34 @@ describe('resource permissions', () => {
     expect(effectiveScopes(undefined, full)).toEqual([]);
   });
 });
+
+describe('worker origin', () => {
+  const domain = 'library.example.org';
+  test('checks the public host before discovery and MCP dispatch', async () => {
+    const { default: worker } = await import('../src/index.js');
+    const { env } = fakeEnv();
+    const ctx = {} as ExecutionContext;
+    const call = (host: string, origin?: string, expected: string | undefined = domain) =>
+      worker.fetch(
+        new Request(`https://${domain}/mcp`, {
+          method: 'POST',
+          headers: { Host: host, ...(origin !== undefined ? { Origin: origin } : {}) },
+        }),
+        { ...env, ZOTERO_MCP_DOMAIN: expected },
+        ctx,
+      );
+    expect((await call(domain)).status).toBe(401);
+    expect((await call(domain, `https://${domain}`)).status).toBe(401);
+    for (const bad of [
+      'null',
+      'http://library.example.org',
+      'https://other.example.org',
+      'https://library.example.org/',
+    ]) {
+      expect((await call(domain, bad)).status).toBe(403);
+    }
+    expect((await call('other.example.org')).status).toBe(403);
+    expect((await call(domain, undefined, 'other.example.org')).status).toBe(403);
+    expect((await call(domain, undefined, '')).status).toBe(403);
+  });
+});

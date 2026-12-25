@@ -8,7 +8,8 @@
   // global_fetch_strictly_public -> required by workers-oauth-provider for CIMD
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
 
-  "observability": { "enabled": true },
+  // Keep application events without recording request URLs for each invocation.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
 
   // The OAuth issuer and the RFC 8707 resource identifier are both derived from
   // the request hostname, so the server must have exactly one public origin.
@@ -21,7 +22,7 @@
   //   ZOTERO_MCP_DOMAIN=zotero-mcp.example.com bun run deploy
   //
   // To serve from the workers.dev origin instead of a custom domain, set
-  // "workers_dev": true and deploy with plain `bun x wrangler deploy`. Enable
+  // "workers_dev": true and set the ZOTERO_MCP_DOMAIN binding to that host. Enable
   // exactly one of the two — with both, half your tokens fail the audience check.
   "workers_dev": false,
   "preview_urls": false,

@@ -14,8 +14,13 @@ arrived on, so a token is only valid for the origin it was minted against — wh
 (`ZOTERO_MCP_DOMAIN`) rather than a value in `wrangler.jsonc` (wrangler does not expand
 environment variables there).
 
+The deployment wrapper sets both the route and the required `ZOTERO_MCP_DOMAIN` Worker
+variable. Direct deployments must pass `--var "ZOTERO_MCP_DOMAIN:$ZOTERO_MCP_DOMAIN"`
+with the exact public host. Only loopback development works without it. Native MCP clients
+may omit Origin. Browser MCP requests and consent submissions must be same-origin.
+
 Prefer not to own a domain? Set `"workers_dev": true` in `wrangler.jsonc`, ship with
-`bun x wrangler deploy`, and use `https://zotero-mcp.<subdomain>.workers.dev` as the origin
+`bun x wrangler deploy --var "ZOTERO_MCP_DOMAIN:zotero-mcp.<subdomain>.workers.dev"`, and use `https://zotero-mcp.<subdomain>.workers.dev` as the origin
 throughout. Enable exactly one of the two.
 
 ## Provisioning
@@ -106,6 +111,10 @@ grant `zotero:write`, and it stores the token. For clients that only take a stat
 a token with `bun run scripts/get-token.ts <origin> --out .token` and send it as
 `Authorization: Bearer <token>`. That script needs a TTY to prompt; in CI or an agent harness,
 set `ZOTERO_MCP_PASSWORD` or pipe the password in on stdin.
+
+Read access is required. Opt in to writes on the consent page, or add `--write` to
+the token command for write operations such as reindexing. Choose a new output filename.
+Existing tokens keep only their confirmed permissions. Reconnect to add missing scopes.
 
 ## How WebDAV writes work
 
