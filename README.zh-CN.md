@@ -83,6 +83,7 @@ claude mcp add --transport http zotero https://zotero-mcp.example.com/mcp
 | `zotero_notes` | 列出、搜索、创建、更新、删除笔记 |
 | `zotero_annotations` | 列出批注；创建锚定到引文的高亮 |
 | `zotero_read_attachment` | PDF 文本、页码范围、大纲或文件状态 |
+| `zotero_index_attachment` | 校验整份 PDF 并更新该附件的 Zotero 全文索引 |
 | `zotero_put_attachment` | 从 URL 或 base64 上传或替换文件 |
 | `zotero_delete_attachment` | 删除附件条目及其 WebDAV 文件 |
 | `zotero_rename_attachments` | 按 Zotero 文件名模板重命名（默认试运行） |

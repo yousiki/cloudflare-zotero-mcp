@@ -214,6 +214,7 @@ describe('MCP surface', () => {
       'zotero_find_duplicates',
       'zotero_get_item',
       'zotero_import_reference',
+      'zotero_index_attachment',
       'zotero_list_collections',
       'zotero_list_tags',
       'zotero_manage_collections',

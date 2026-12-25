@@ -87,6 +87,7 @@ variables — see the **[deployment guide](docs/deployment.md)**.
 | `zotero_notes` | List, search, create, update, trash notes |
 | `zotero_annotations` | List annotations; create highlights anchored to quoted text |
 | `zotero_read_attachment` | PDF text, page ranges, outline, or file status |
+| `zotero_index_attachment` | Replace the Zotero full-text index for one verified, complete PDF |
 | `zotero_put_attachment` | Upload or replace a file from a URL or base64 |
 | `zotero_delete_attachment` | Delete the attachment item and its WebDAV files |
 | `zotero_rename_attachments` | Rename via Zotero's filename template (dry run by default) |

@@ -17,6 +17,7 @@ const MAX_UPLOAD_BYTES = 40 * 1024 * 1024;
 
 export function registerAttachmentTools(server: McpServer, context: ZoteroMcpContext): void {
   registerRead(server, context);
+  registerIndex(server, context);
   registerPut(server, context);
   registerDelete(server, context);
   registerRename(server, context);
@@ -31,7 +32,7 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
       title: 'Read an attachment',
       description:
         "Read the text of a PDF (or text) attachment. Accepts a parent item key and picks its PDF automatically. Whole-document reads use Zotero's own full-text index when available; page ranges always read the file from WebDAV.",
-      inputSchema: z.object({
+      inputSchema: z.strictObject({
         itemKey: objectKey.describe('Parent item or attachment key.'),
         mode: z.enum(['text', 'outline', 'info']).default('text'),
         fromPage: z.number().int().min(1).optional(),
@@ -47,10 +48,6 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
           .boolean()
           .default(false)
           .describe("Bypass Zotero's index and re-extract from the file."),
-        writeBackIndex: z
-          .boolean()
-          .default(false)
-          .describe('Requires write access. Re-extract and upload only a complete, verified PDF.'),
       }),
       outputSchema: z.object({
         attachmentKey: z.string(),
@@ -66,17 +63,13 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
           .describe('Stored-file details, for mode "info".'),
       }),
       annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
+        readOnlyHint: true,
+        destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
       },
     },
-    async ({ itemKey, mode, fromPage, toPage, maxPages, forceFile, writeBackIndex }) => {
-      if (writeBackIndex) {
-        assertWritable(context);
-        if (mode !== 'text') throw new Error('Index updates require text mode.');
-      }
+    async ({ itemKey, mode, fromPage, toPage, maxPages, forceFile }) => {
       if (mode === 'outline') {
         const { attachmentKey, outline } = await context.reader.readOutline(itemKey);
         const text =
@@ -129,7 +122,6 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
         toPage,
         maxPages,
         forceFile,
-        writeBackIndex,
       });
 
       const header = [
@@ -160,6 +152,42 @@ function registerRead(server: McpServer, context: ZoteroMcpContext): void {
 }
 
 /* -------------------------------------------------------------------------- */
+
+function registerIndex(server: McpServer, context: ZoteroMcpContext): void {
+  server.registerTool(
+    'zotero_index_attachment',
+    {
+      title: 'Update the full-text index for one PDF',
+      description:
+        "Replace Zotero's full-text index for a complete, verified PDF from WebDAV. Use zotero_read_attachment to read without writing.",
+      inputSchema: z.strictObject({
+        itemKey: objectKey.describe('Parent item or attachment key.'),
+        maxPages: z
+          .number()
+          .int()
+          .min(1)
+          .max(200)
+          .default(60)
+          .describe('Stop without writing if the PDF exceeds this page count.'),
+      }),
+      outputSchema: z.object({ attachmentKey: z.string(), indexedPages: z.number() }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ itemKey, maxPages }) => {
+      assertWritable(context);
+      const result = await context.reader.indexAttachment(itemKey, maxPages);
+      return textResult(
+        `Indexed ${result.indexedPages} pages for ${result.attachmentKey}.`,
+        result,
+      );
+    },
+  );
+}
 
 function registerPut(server: McpServer, context: ZoteroMcpContext): void {
   server.registerTool(

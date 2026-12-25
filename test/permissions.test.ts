@@ -44,7 +44,7 @@ const writes: Action[] = [
   ),
   ['annotations', { action: 'create', itemKey, page: 1, type: 'note' }],
   ['annotations', { action: 'create', itemKey, page: 1, text: 'Example' }],
-  ['read_attachment', { itemKey, writeBackIndex: true }],
+  ['index_attachment', { itemKey }],
   ['put_attachment', { base64Data: 'QQ==' }],
   ['put_attachment', { base64Data: 'QQ==', replaceAttachmentKey: itemKey }],
   ['delete_attachment', { attachmentKey: itemKey }],
@@ -187,8 +187,7 @@ describe('library operations by authorization', () => {
   for (const [label, token, grant, canWrite] of [
     ['read', read, read, false],
     ['full', full, full, true],
-    ['exchange narrowed', read, full, false],
-    ['refresh narrowed', read, full, false],
+    ['narrowed token', read, full, false],
     ['older grant', full, undefined, false],
   ] as const) {
     test(label, async () => {
@@ -254,6 +253,31 @@ describe('library operations by authorization', () => {
 });
 
 describe('index updates', () => {
+  test('exposes a read-only PDF reader and a separate full-text update', async () => {
+    const f = fixture(full);
+    try {
+      await f.connect();
+      const reader = (await f.client.listTools()).tools.find(
+        (t) => t.name === 'zotero_read_attachment',
+      );
+      expect(reader?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+      expect(reader?.inputSchema.properties).not.toHaveProperty('writeBackIndex');
+      const legacy = await f.client.callTool({
+        name: 'zotero_read_attachment',
+        arguments: { itemKey, writeBackIndex: true },
+      });
+      expect(legacy.isError).toBe(true);
+      expect(f.changes).toEqual([]);
+      const result = await f.client.callTool({
+        name: 'zotero_index_attachment',
+        arguments: { itemKey },
+      });
+      expect(result.structuredContent).toMatchObject({ attachmentKey: itemKey, indexedPages: 2 });
+      expect(f.changes).toEqual(['PUT /users/1/items/FILE0001/fulltext']);
+    } finally {
+      await f.close();
+    }
+  });
   for (const [label, md5, args] of [
     ['partial', digest, { maxPages: 1 }],
     ['range', digest, { fromPage: 1 }],
@@ -265,8 +289,8 @@ describe('index updates', () => {
       try {
         await f.connect();
         const result = await f.client.callTool({
-          name: 'zotero_read_attachment',
-          arguments: { itemKey, writeBackIndex: true, ...args },
+          name: 'zotero_index_attachment',
+          arguments: { itemKey, ...args },
         });
         expect(f.changes).toHaveLength(0);
         expect(result.isError).toBe(true);

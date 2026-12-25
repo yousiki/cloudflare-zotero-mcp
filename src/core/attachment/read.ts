@@ -35,8 +35,6 @@ export interface ReadTextOptions {
   maxPages?: number;
   /** Skip Zotero's server-side index and always read the real file. */
   forceFile?: boolean;
-  /** Push extracted text back to Zotero's index so other clients benefit. */
-  writeBackIndex?: boolean;
 }
 
 export interface AttachmentText {
@@ -140,9 +138,7 @@ export class AttachmentReader {
     const wantsWholeDocument = options.fromPage === undefined && options.toPage === undefined;
 
     // Zotero's own index is free and costs no CPU, but it has no page structure.
-    if (options.writeBackIndex && !wantsWholeDocument)
-      throw new AttachmentError('Index updates require the whole document.');
-    if (!options.writeBackIndex && !options.forceFile && wantsWholeDocument) {
+    if (!options.forceFile && wantsWholeDocument) {
       const indexed = await this.zotero.getFulltext(attachment.key);
       if (indexed?.content) {
         return {
@@ -157,7 +153,7 @@ export class AttachmentReader {
     const cacheKey = `text:${attachment.key}:${attachment.data.md5 ?? attachment.version}:${
       options.fromPage ?? 1
     }-${options.toPage ?? 'end'}:${options.maxPages ?? 'default'}`;
-    const cached = !options.writeBackIndex && (await this.cache?.get(cacheKey));
+    const cached = await this.cache?.get(cacheKey);
     if (cached) {
       return { ...(JSON.parse(cached) as AttachmentText), attachmentKey: attachment.key };
     }
@@ -165,27 +161,33 @@ export class AttachmentReader {
     const file = await this.download(attachment);
     const result = await this.extractText(file, options);
 
-    if (options.writeBackIndex) {
-      if (
-        !result.text.trim() ||
-        !result.totalPages ||
-        result.truncated ||
-        result.pages?.length !== result.totalPages ||
-        !result.pages.every((page, i) => page === i + 1)
-      ) {
-        throw new AttachmentError(
-          'Only a complete PDF with a verified checksum can update the index.',
-        );
-      }
-      await verifyCurrentAttachment(this.zotero, file);
-      await this.zotero.putFulltext(attachment.key, {
-        content: result.text,
-        indexedPages: result.totalPages,
-        totalPages: result.totalPages,
-      });
-    }
     await this.cache?.put(cacheKey, JSON.stringify(result), 60 * 60 * 24 * 30);
     return result;
+  }
+
+  /** Always verify a fresh, complete PDF before replacing its full-text index. */
+  async indexAttachment(itemKey: string, maxPages: number) {
+    const attachment = await this.resolveAttachment(itemKey);
+    const file = await this.download(attachment);
+    const result = await this.extractText(file, { maxPages });
+    if (
+      !result.text.trim() ||
+      !result.totalPages ||
+      result.truncated ||
+      result.pages?.length !== result.totalPages ||
+      !result.pages.every((page, i) => page === i + 1)
+    ) {
+      throw new AttachmentError(
+        'Only a complete PDF with a verified checksum can update the index.',
+      );
+    }
+    await verifyCurrentAttachment(this.zotero, file);
+    await this.zotero.putFulltext(attachment.key, {
+      content: result.text,
+      indexedPages: result.totalPages,
+      totalPages: result.totalPages,
+    });
+    return { attachmentKey: attachment.key, indexedPages: result.totalPages };
   }
 
   private async extractText(
