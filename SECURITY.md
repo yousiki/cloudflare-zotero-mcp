@@ -28,12 +28,13 @@ the 8-attempt ceiling before the counter catches up. It slows a brute force; it 
 stop one. Password strength is the real control.
 
 **A token is as strong as the password.** Anyone who can complete the OAuth flow can mint a
-token, and `scripts/get-token.ts` writes one to `.token` in plain text. That file is
+token, and `scripts/get-token.ts --out .token` saves one in plain text. That file is
 gitignored — keep it that way, and treat it like a password.
 
 **`zotero:write` is destructive.** It covers `zotero_delete_items` (with `permanent: true`,
-bypassing the trash) and `zotero_delete_attachment`, which removes files from WebDAV. Untick
-the scope at the consent screen for clients that only need to read.
+bypassing the trash) and `zotero_delete_attachment`, which removes files from WebDAV. Write access requires
+read access and an explicit choice on the consent screen. The token helper also defaults to
+read-only. Pass `--write` only when needed and use a new output path each time.
 
 **Rotating credentials.** `wrangler secret put <NAME>` then redeploy. Rotating
 `AUTH_PASSWORD` does not invalidate tokens already issued — to cut those off, delete the

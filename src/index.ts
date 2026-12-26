@@ -1,8 +1,12 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
+import {
+  insufficientScope,
+  OAuthProvider,
+  type OAuthResourceContext,
+} from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { type AuthProps, authorizationHandler } from './auth/handler.js';
-import { ALL_SCOPES, SCOPE_READ } from './context.js';
+import { ALL_SCOPES, effectiveScopes, SCOPE_READ } from './context.js';
 import type { Env } from './env.js';
 import { buildContext, semanticIndex, syncBatchLimit, textCache, zoteroClient } from './env.js';
 import { syncSemanticIndex } from './jobs/index-sync.js';
@@ -14,14 +18,16 @@ import { createServer } from './server.js';
  */
 class ZoteroMcpApi extends WorkerEntrypoint<Env, AuthProps> {
   override async fetch(request: Request): Promise<Response> {
-    const props = this.ctx.props ?? { userId: 'owner', scopes: [SCOPE_READ] };
-    const scopes = props.scopes?.length ? props.scopes : [SCOPE_READ];
+    const { auth, props } = this.ctx as OAuthResourceContext<AuthProps>;
+    if (!auth) return new Response('Unauthorized', { status: 401 });
+    const scopes = effectiveScopes(auth.scope, props?.scopes);
+    if (!scopes.includes(SCOPE_READ)) return insufficientScope(auth, [SCOPE_READ]);
 
     const handler = createMcpHandler(() => createServer(buildContext(this.env, scopes)));
     return handler.fetch(request, {
       authInfo: {
         token: '',
-        clientId: props.userId,
+        clientId: auth.clientId ?? '',
         scopes,
       },
     });
@@ -61,9 +67,9 @@ function providerFor(request: Request): OAuthProvider<Env> {
 
       resourceMetadata: { resource: `${origin}/mcp`, resource_name: 'Zotero MCP' },
       scopesSupported: [...ALL_SCOPES],
-      onError: ({ status, code, internal }) => {
+      onError: ({ status, code }) => {
         // A 401 is every client's first request to /mcp; anything else is worth a line.
-        if (status !== 401) console.warn('oauth:', { status, code, ...internal });
+        if (status !== 401) console.warn('oauth:', { status, code });
       },
     });
     providers.set(origin, provider);
@@ -71,9 +77,34 @@ function providerFor(request: Request): OAuthProvider<Env> {
   return provider;
 }
 
+/** Validate the deployment before using its host for discovery or token audiences. */
+function acceptsOrigin(request: Request, domain?: string): boolean {
+  const url = new URL(request.url);
+  const host = request.headers.get('Host')?.toLowerCase();
+  // URL drops an explicit default port. Compare literal authorities so that
+  // paths, credentials or other URL syntax are never accepted as Host.
+  const defaultPort = url.protocol === 'https:' ? '443' : '80';
+  if (host !== url.host && (url.port || host !== `${url.hostname}:${defaultPort}`)) return false;
+  if (domain) {
+    if (url.origin !== `https://${domain.toLowerCase()}`) return false;
+  } else if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    return false;
+  }
+  const origin = request.headers.get('Origin');
+  return !url.pathname.startsWith('/mcp') || origin === null || origin === url.origin;
+}
+
 export default {
-  fetch: (request: Request, env: Env, ctx: ExecutionContext) =>
-    providerFor(request).fetch(request, env, ctx),
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    if (!acceptsOrigin(request, env.ZOTERO_MCP_DOMAIN))
+      return new Response('Forbidden', { status: 403 });
+    try {
+      return await providerFor(request).fetch(request, env, ctx);
+    } catch {
+      console.error('Request processing failed');
+      return new Response('Request processing failed', { status: 500 });
+    }
+  },
 
   /** Keeps the semantic index in step with the library. */
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
@@ -85,13 +116,15 @@ export default {
         limit: syncBatchLimit(env),
       })
         .then((report) => {
-          console.log('ai search sync:', report.message);
+          const { submitted, removed, remaining, backlog, failed } = report;
+          console.log('ai search sync:', { submitted, removed, remaining, backlog, failed });
           // The scheduled run is the only one nobody is watching, so a
           // misconfigured index would otherwise go unmentioned until a search
           // came back short.
-          if (report.warning) console.warn('ai search sync:', report.warning);
+          if (report.warning)
+            console.warn('AI Search settings differ from the configured defaults.');
         })
-        .catch((error) => console.error('ai search sync failed:', error)),
+        .catch(() => console.error('AI Search sync failed.')),
     );
   },
 } satisfies ExportedHandler<Env>;

@@ -11,7 +11,7 @@
  * `wrangler deploy`.
  *
  * Serving from workers.dev instead is a wrangler.jsonc change ("workers_dev":
- * true) plus a plain `bun x wrangler deploy`; see the comment in that file.
+ * true) plus a ZOTERO_MCP_DOMAIN binding for the workers.dev host.
  */
 
 const args = process.argv.slice(2);
@@ -41,7 +41,17 @@ if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain)) {
 }
 
 const { exitCode } = Bun.spawnSync({
-  cmd: ['bun', 'x', 'wrangler', 'deploy', '--domain', domain, ...passthrough],
+  cmd: [
+    'bun',
+    'x',
+    'wrangler',
+    'deploy',
+    '--domain',
+    domain,
+    '--var',
+    `ZOTERO_MCP_DOMAIN:${domain}`,
+    ...passthrough,
+  ],
   stdio: ['inherit', 'inherit', 'inherit'],
 });
 process.exit(exitCode);

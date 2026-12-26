@@ -1,6 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { assertWritable, type ZoteroMcpContext } from '../context.js';
+import { AttachmentError } from '../core/attachment/read.js';
 import { openRemotePdf } from '../core/attachment/remote.js';
 import { buildRenamedFilename } from '../core/attachment/rename.js';
 import { formatItemList } from '../core/format/items.js';
@@ -34,6 +35,7 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
         itemKey: z.string().optional(),
         existingKeys: z.array(z.string()),
         attachmentKey: z.string().nullable(),
+        attachmentWarning: z.string().optional(),
         source: z.string(),
         title: z.string(),
       }),
@@ -45,11 +47,15 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       const detected = detectIdentifier(identifier);
       if (!detected) {
         throw new Error(
-          `"${identifier}" does not look like a DOI, arXiv id or ISBN. Create the item manually with zotero_create_items if it has no identifier.`,
+          'Provide a DOI, arXiv id or ISBN. Create the item manually with zotero_create_items if it has no identifier.',
         );
       }
 
-      const reference = await resolveReference(detected, { contactEmail: context.contactEmail });
+      const reference = await resolveReference(detected, {
+        contactEmail: context.contactEmail,
+      }).catch(() => {
+        throw new Error('Could not resolve the reference. Check its identifier and try again.');
+      });
       const existing = await findExisting(context, reference);
 
       if (existing.length > 0 && !allowDuplicate) {
@@ -85,7 +91,7 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       }
 
       const response = await context.zotero.writeObjects('items', [payload]);
-      const summary = summarizeWrite(response, [{ label: reference.title }]);
+      const summary = summarizeWrite(response);
       assertNoFailures(summary.failures, 'creating the imported item');
       const itemKey = summary.created[0] as string;
 
@@ -94,17 +100,18 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
       ];
 
       let attachmentKey: string | null = null;
+      let attachmentWarning: string | undefined;
       const candidatePdf = pdfUrl ?? reference.pdfUrl;
       if (attachPdf && candidatePdf) {
         try {
           attachmentKey = await attachPdfFrom(context, itemKey, candidatePdf);
-          lines.push(`Attached PDF from ${candidatePdf} as ${attachmentKey}`);
+          lines.push(`Attached PDF as ${attachmentKey}`);
         } catch (error) {
-          lines.push(
-            `Could not attach the PDF from ${candidatePdf}: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
+          attachmentWarning =
+            error instanceof AttachmentError
+              ? error.message
+              : 'Could not attach the PDF. Check the source and existing attachments before retrying.';
+          lines.push(attachmentWarning);
         }
       } else if (attachPdf) {
         lines.push('No open-access PDF was found. Supply pdfUrl if you have one.');
@@ -114,6 +121,7 @@ export function registerImportTools(server: McpServer, context: ZoteroMcpContext
         itemKey,
         existingKeys: existing.map((item) => item.key),
         attachmentKey,
+        attachmentWarning,
         source: reference.source,
         title: reference.title,
       });
@@ -141,23 +149,24 @@ async function attachPdfFrom(
   parentItemKey: string,
   url: string,
 ): Promise<string> {
-  const remote = await openRemotePdf(url);
+  if (!context.webdav) throw new AttachmentError('WebDAV is not configured.');
 
   // Name it through the same template the rename tool uses, reading the parent
   // back for Zotero's own `creatorSummary`. Hand-rolling the name here produced
   // files that `zotero_rename_attachments` then wanted to rename immediately:
   // no "et al.", no character sanitising, and a byte cap that could eat ".pdf".
   const parent = await context.zotero.getItem(parentItemKey);
+  const filename = buildRenamedFilename(parent.data, 'attachment.pdf', undefined, {
+    creatorSummary: parent.meta?.creatorSummary,
+  });
+  const remote = await openRemotePdf(url);
   const result = await context.writer.createFromStream({
     parentItemKey,
-    filename: buildRenamedFilename(parent.data, 'attachment.pdf', undefined, {
-      creatorSummary: parent.meta?.creatorSummary,
-    }),
+    filename,
     contentType: 'application/pdf',
     body: remote.stream,
     byteLength: remote.byteLength,
     title: 'Full Text PDF',
-    url,
   });
   return result.attachmentKey;
 }

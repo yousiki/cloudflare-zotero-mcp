@@ -3,12 +3,28 @@ import * as z from 'zod/v4';
 import { assertWritable, type ZoteroMcpContext } from '../context.js';
 import { yearOf } from '../core/format/items.js';
 import { normalizeDoi } from '../core/sources/identifiers.js';
+import { ZoteroApiError } from '../core/zotero/client.js';
 import type { ZoteroItem } from '../core/zotero/types.js';
 import { syncSemanticIndex } from '../jobs/index-sync.js';
 import { objectKey, textResult } from './common.js';
 
 /** Child types that follow an item when duplicates are merged. */
 const CHILD_TYPES = new Set(['attachment', 'note']);
+
+const mergeReportSchema = z.object({
+  reason: z.string(),
+  keys: z.array(z.string()),
+  titles: z.array(z.string()),
+  merged: z.boolean(),
+  status: z.enum(['preview', 'skipped', 'merged', 'failed', 'unattempted']),
+  movedChildren: z.array(z.string()),
+  masterUpdated: z.boolean(),
+  trashed: z.array(z.string()),
+  failedKey: z.string().optional(),
+  unattempted: z.array(z.string()),
+  detail: z.string().optional(),
+});
+type MergeReport = z.infer<typeof mergeReportSchema>;
 
 export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpContext): void {
   server.registerTool(
@@ -50,7 +66,7 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
           ),
         message: z.string(),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ full, limit }) => {
       assertWritable(context);
@@ -60,6 +76,8 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
         store: context.store,
         full,
         limit,
+      }).catch(() => {
+        throw new Error('Index sync failed. Check the configured services before resuming.');
       });
       return textResult(
         [
@@ -95,7 +113,7 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
     {
       title: 'Find and merge duplicate items',
       description:
-        'Group items that share a DOI, ISBN or title+year. With merge=true the richest copy is kept, children and collections move onto it, and the others go to the trash.',
+        'Group items that share a DOI, ISBN or title+year. With merge=true the richest copy is kept, children and collections move onto it, and the others go to the trash. Groups that fail preflight are skipped. A write failure stops the batch. Check each group status.',
       inputSchema: z.object({
         collectionKey: objectKey.optional().describe('Restrict the scan to one collection.'),
         itemType: z.string().optional().describe('Restrict the scan to one item type.'),
@@ -115,40 +133,18 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
       }),
       outputSchema: z.object({
         scanned: z.number(),
-        groups: z.array(
-          z.object({
-            reason: z.string(),
-            keys: z.array(z.string()),
-            titles: z.array(z.string()),
-            merged: z.boolean(),
-          }),
-        ),
+        groups: z.array(mergeReportSchema),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ collectionKey, itemType, scanLimit, merge, mergeKeys }) => {
-      if (merge) assertWritable(context);
+      if (merge || mergeKeys) assertWritable(context);
 
-      if (mergeKeys?.length) {
-        const items = await Promise.all(mergeKeys.map((key) => context.zotero.getItem(key)));
-        const [master, ...duplicates] = items as [ZoteroItem, ...ZoteroItem[]];
-        await mergeGroup(context, master, duplicates);
-        return textResult(
-          `Merged ${duplicates.length} item(s) into ${master.key}: ${duplicates
-            .map((item) => item.key)
-            .join(', ')}`,
-          {
-            scanned: items.length,
-            groups: [
-              {
-                reason: 'explicit',
-                keys: mergeKeys,
-                titles: items.map((item) => String(item.data.title ?? '')),
-                merged: true,
-              },
-            ],
-          },
-        );
+      if (mergeKeys) {
+        const keys = [...new Set(mergeKeys)];
+        if (keys.length < 2) throw new Error('Choose at least two distinct items to merge.');
+        const items = await Promise.all(keys.map((key) => context.zotero.getItem(key)));
+        return processGroups(context, [{ reason: 'explicit', items }], items.length, true);
       }
 
       const page = collectionKey
@@ -158,49 +154,91 @@ export function registerMaintenanceTools(server: McpServer, context: ZoteroMcpCo
       const candidates = page.items.filter(
         (item) => !CHILD_TYPES.has(String(item.data.itemType)) && !item.data.deleted,
       );
-      const groups = groupDuplicates(candidates);
-
-      const report: Array<{ reason: string; keys: string[]; titles: string[]; merged: boolean }> =
-        [];
-      for (const group of groups) {
-        const ordered = [...group.items].sort(byRichness);
-        const [master, ...duplicates] = ordered as [ZoteroItem, ...ZoteroItem[]];
-        if (merge) await mergeGroup(context, master, duplicates);
-        report.push({
-          reason: group.reason,
-          keys: ordered.map((item) => item.key),
-          titles: ordered.map((item) => String(item.data.title ?? '')),
-          merged: merge,
-        });
-      }
-
-      const lines =
-        report.length === 0
-          ? [`Scanned ${candidates.length} items; no duplicates found.`]
-          : [
-              `Scanned ${candidates.length} items and found ${report.length} duplicate group(s)${
-                merge ? ', all merged' : ''
-              }.`,
-              '',
-              ...report.map((group) => {
-                const [keep, ...rest] = group.keys;
-                return [
-                  `- match on ${group.reason}: ${group.titles[0]}`,
-                  `  keep: ${keep}`,
-                  `  ${merge ? 'trashed' : 'duplicates'}: ${rest.join(', ')}`,
-                ].join('\n');
-              }),
-              '',
-              merge ? '' : 'Re-run with merge=true to apply, or pass mergeKeys to merge one group.',
-            ];
-
-      return textResult(lines.filter(Boolean).join('\n'), {
-        scanned: candidates.length,
-        groups: report,
-      });
+      return processGroups(context, groupDuplicates(candidates), candidates.length, merge);
     },
   );
 }
+
+async function processGroups(
+  context: ZoteroMcpContext,
+  groups: DuplicateGroup[],
+  scanned: number,
+  merge: boolean,
+) {
+  const reports: MergeReport[] = [];
+  const plans: { plan: MergePlan; report: MergeReport }[] = [];
+  for (const group of groups) {
+    const items = group.reason === 'explicit' ? group.items : [...group.items].sort(byRichness);
+    const [master, ...duplicates] = items as [ZoteroItem, ...ZoteroItem[]];
+    const report: MergeReport = {
+      reason: group.reason,
+      keys: items.map((i) => i.key),
+      titles: items.map((i) => String(i.data.title ?? '')),
+      merged: false,
+      status: merge ? 'unattempted' : 'preview',
+      movedChildren: [],
+      masterUpdated: false,
+      trashed: [],
+      unattempted: [],
+    };
+    reports.push(report);
+    if (!merge) continue;
+    try {
+      const plan = await planMerge(context, master, duplicates);
+      report.unattempted = [...plan.children, master, ...duplicates].map((item) => item.key);
+      plans.push({ plan, report });
+    } catch (error) {
+      report.status = 'skipped';
+      report.detail =
+        error instanceof MergeCheckError
+          ? error.message
+          : 'Could not verify the group. Check the library before continuing.';
+    }
+  }
+  // A group that fails preflight has made no changes. After a write fails,
+  // stop the batch and keep the remaining plans explicitly unattempted.
+  let failed = false;
+  for (const { plan, report } of plans) {
+    try {
+      await mergeGroup(context, plan, report);
+      report.status = 'merged';
+      report.merged = true;
+    } catch (error) {
+      report.status = 'failed';
+      report.failedKey = report.unattempted.shift();
+      report.detail =
+        error instanceof ZoteroApiError || error instanceof MergeCheckError
+          ? error.message
+          : 'Operation unconfirmed. Check the item before continuing.';
+      failed = true;
+      break;
+    }
+  }
+  const lines = [
+    reports.length
+      ? `Scanned ${scanned} items and found ${reports.length} duplicate group(s).`
+      : `Scanned ${scanned} items; no duplicates found.`,
+  ];
+  for (const r of reports) {
+    lines.push(
+      `- ${r.status} (${r.reason}) ${r.titles[0]} — keep ${r.keys[0]}, duplicates ${r.keys.slice(1).join(', ')}`,
+    );
+    if (r.movedChildren.length) lines.push(`  moved children: ${r.movedChildren.join(', ')}`);
+    if (r.masterUpdated) lines.push(`  updated: ${r.keys[0]}`);
+    if (r.trashed.length) lines.push(`  trashed: ${r.trashed.join(', ')}`);
+    if (r.failedKey) lines.push(`  failed or unconfirmed: ${r.failedKey}`);
+    if (r.unattempted.length) lines.push(`  not attempted: ${r.unattempted.join(', ')}`);
+    if (r.detail) lines.push(`  ${r.detail}`);
+  }
+  if (!merge && reports.length)
+    lines.push('Re-run with merge=true to apply, or pass mergeKeys to merge one group.');
+  const result = textResult(lines.join('\n'), { scanned, groups: reports });
+  return failed || (merge && reports.length > 0 && !plans.length)
+    ? { ...result, isError: true }
+    : result;
+}
+
+class MergeCheckError extends Error {}
 
 interface DuplicateGroup {
   reason: string;
@@ -260,14 +298,73 @@ function byRichness(a: ZoteroItem, b: ZoteroItem): number {
   return String(a.data.dateAdded ?? '').localeCompare(String(b.data.dateAdded ?? ''));
 }
 
-async function mergeGroup(
+interface MergePlan {
+  master: ZoteroItem;
+  duplicates: ZoteroItem[];
+  children: ZoteroItem[];
+}
+
+async function planMerge(
   context: ZoteroMcpContext,
   master: ZoteroItem,
   duplicates: ZoteroItem[],
-): Promise<void> {
-  if (duplicates.length === 0) return;
+): Promise<MergePlan> {
+  assertWritable(context);
+  const items = [master, ...duplicates];
+  const seen = new Set(items.map((item) => item.key));
+  if (
+    !duplicates.length ||
+    seen.size !== items.length ||
+    items.some(
+      (item) =>
+        item.data.deleted ||
+        item.data.parentItem ||
+        CHILD_TYPES.has(item.data.itemType) ||
+        item.data.itemType === 'annotation' ||
+        item.library.type !== master.library.type ||
+        item.library.id !== master.library.id,
+    )
+  ) {
+    throw new MergeCheckError('Merge distinct top-level library items only.');
+  }
+  const children: ZoteroItem[] = [];
+  for (const duplicate of duplicates) {
+    const listed = await context.zotero.getCompleteChildren(duplicate.key).catch(() => {
+      throw new MergeCheckError(
+        `Cannot verify every child of ${duplicate.key} in one page. Check the library or merge in Zotero.`,
+      );
+    });
+    if (listed.some((child) => child.data.deleted))
+      throw new MergeCheckError(`${duplicate.key} has children in the trash. Merge in Zotero.`);
+    if (duplicate.meta?.numChildren !== undefined && duplicate.meta.numChildren !== listed.length) {
+      throw new MergeCheckError(
+        `Child count changed for ${duplicate.key}. Check the library before merging.`,
+      );
+    }
+    for (const child of listed) {
+      if (
+        seen.has(child.key) ||
+        child.data.parentItem !== duplicate.key ||
+        !CHILD_TYPES.has(child.data.itemType)
+      ) {
+        throw new MergeCheckError(
+          `Cannot safely transfer every child of ${duplicate.key}. Merge in Zotero instead.`,
+        );
+      }
+      seen.add(child.key);
+      children.push(child);
+    }
+  }
+  return { master, duplicates, children };
+}
 
-  const libraryId = await context.zotero.resolveLibraryId();
+async function mergeGroup(
+  context: ZoteroMcpContext,
+  { master, duplicates, children }: MergePlan,
+  report: MergeReport,
+): Promise<void> {
+  assertWritable(context);
+  const prefix = await context.zotero.prefix();
   const tags = new Map((master.data.tags ?? []).map((tag) => [tag.tag, tag]));
   const collections = new Set(master.data.collections ?? []);
   const replaces = new Set(toArray(master.data.relations?.['dc:replaces']));
@@ -275,13 +372,13 @@ async function mergeGroup(
   for (const duplicate of duplicates) {
     for (const tag of duplicate.data.tags ?? []) tags.set(tag.tag, tag);
     for (const collection of duplicate.data.collections ?? []) collections.add(collection);
-    replaces.add(`http://zotero.org/users/${libraryId}/items/${duplicate.key}`);
+    replaces.add(`http://zotero.org${prefix}/items/${duplicate.key}`);
+  }
 
-    // Re-parent children one at a time: each needs its own version guard.
-    for (const child of await context.zotero.getItemChildren(duplicate.key)) {
-      if (!CHILD_TYPES.has(String(child.data.itemType))) continue;
-      await context.zotero.patchItem(child.key, { parentItem: master.key }, child.version);
-    }
+  for (const child of children) {
+    await context.zotero.patchItem(child.key, { parentItem: master.key }, child.version);
+    report.movedChildren.push(child.key);
+    report.unattempted.shift();
   }
 
   await context.zotero.patchItem(
@@ -293,10 +390,18 @@ async function mergeGroup(
     },
     master.version,
   );
+  report.masterUpdated = true;
+  report.unattempted.shift();
 
   for (const duplicate of duplicates) {
-    const fresh = await context.zotero.getItem(duplicate.key);
-    await context.zotero.patchItem(duplicate.key, { deleted: 1 }, fresh.version);
+    if ((await context.zotero.getCompleteChildren(duplicate.key)).length) {
+      throw new MergeCheckError(
+        'Children remain after transfer. Check the library before continuing.',
+      );
+    }
+    await context.zotero.patchItem(duplicate.key, { deleted: 1 }, duplicate.version);
+    report.trashed.push(duplicate.key);
+    report.unattempted.shift();
   }
 }
 

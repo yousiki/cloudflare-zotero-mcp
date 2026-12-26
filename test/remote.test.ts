@@ -1,6 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import {
   MAX_REMOTE_FILE_BYTES,
+  openRemoteFile,
   openRemotePdf,
   RemoteFileError,
 } from '../src/core/attachment/remote.js';
@@ -31,7 +32,7 @@ describe('Md5Hasher', () => {
 
 describe('stored zip stream', () => {
   test('round-trips without buffering a second copy of the file', async () => {
-    const stream = zipStoredStream('paper.pdf', new Blob([PDF]).stream());
+    const stream = zipStoredStream('paper.pdf', new Blob([PDF]).stream().getReader());
     const zipped = new Uint8Array(await new Response(stream).arrayBuffer());
     expect(zipped.byteLength).toBe(storedZipSize('paper.pdf', PDF.byteLength));
     const unzipped = unzipAttachment(zipped);
@@ -135,7 +136,7 @@ describe('WebDAV 530', () => {
   test('explains Origin DNS on a 530 PUT', async () => {
     const stub = stubFetch([
       {
-        match: (r) => r.method === 'PUT',
+        match: () => true,
         respond: () => new Response('error code: 530', { status: 530 }),
       },
     ]);
@@ -149,4 +150,229 @@ describe('WebDAV 530', () => {
       /Origin DNS/,
     );
   });
+});
+
+describe('file source policy', () => {
+  test('resolves relative links and follows HTTPS publisher and CDN hops', async () => {
+    const requests: string[] = [];
+    const remote = await openRemotePdf('https://publisher.example.org/article', {
+      fetch: async (url, init) => {
+        expect(init?.redirect).toBe('manual');
+        requests.push(url);
+        if (requests.length === 1)
+          return new Response(null, { status: 302, headers: { Location: '/paper' } });
+        if (requests.length === 2)
+          return new Response(null, {
+            status: 307,
+            headers: { Location: 'https://cdn.example.org/book.pdf?signature=sample' },
+          });
+        return new Response(PDF);
+      },
+    });
+    expect(requests).toEqual([
+      'https://publisher.example.org/article',
+      'https://publisher.example.org/paper',
+      'https://cdn.example.org/book.pdf?signature=sample',
+    ]);
+    expect(await new Response(remote.stream).text()).toContain('%PDF');
+  });
+  test('checks each destination before contacting it', async () => {
+    for (const target of [
+      'http://example.org:8080',
+      'https://localhost',
+      'https://127.0.0.1',
+      'https://[::1]',
+      'https://example.internal',
+      'https://user@example.org',
+      'https://example.org:8443',
+      'file:///example',
+    ]) {
+      let calls = 0;
+      const transport = async () => {
+        calls++;
+        return new Response(null, { status: 302, headers: { Location: target } });
+      };
+      await expect(openRemotePdf(target, { fetch: transport })).rejects.toThrow();
+      expect(calls).toBe(0);
+      await expect(openRemotePdf('https://example.org', { fetch: transport })).rejects.toThrow();
+      expect(calls).toBe(1);
+    }
+  });
+  test('bounds redirect chains and omits temporary links from network errors', async () => {
+    let count = 0;
+    await expect(
+      openRemotePdf('https://example.org', {
+        fetch: async () => {
+          count++;
+          return new Response(null, { status: 301, headers: { Location: '/paper' } });
+        },
+      }),
+    ).rejects.toThrow(/redirect/i);
+    expect(count).toBeLessThanOrEqual(6);
+    const url = 'https://example.org/file?signature=sample';
+    const error = await openRemotePdf(url, {
+      fetch: async () => {
+        throw new Error(url);
+      },
+    }).catch((e) => String(e));
+    expect(String(error)).not.toContain('signature');
+  });
+});
+
+describe('upstream request boundaries', () => {
+  test('keeps private headers on the configured service and omits upstream error bodies', async () => {
+    const modes: (string | undefined)[] = [];
+    const fetcher = async (_url: string, init?: RequestInit) => {
+      modes.push(init?.redirect);
+      return new Response('private sample', {
+        status: 302,
+        headers: { Location: 'https://files.example.org' },
+      });
+    };
+    const dav = new WebDavClient({
+      url: 'https://dav.example.org/private',
+      username: 'a',
+      password: 'b',
+      fetch: fetcher,
+    });
+    const zotero = new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: fetcher });
+    for (const promise of [dav.getZip('TEST0001'), zotero.getItem('TEST0001')]) {
+      const error = await promise.catch((e) => String(e));
+      expect(String(error)).toContain('302');
+      expect(String(error)).not.toContain('private');
+      expect(String(error)).not.toContain('TEST0001');
+    }
+    expect(modes).toEqual(['manual', 'manual']);
+  });
+  test('keeps malformed service payloads out of tool errors', async () => {
+    const zotero = new ZoteroClient({
+      apiKey: 'k',
+      libraryId: 1,
+      fetch: async () => new Response('private sample'),
+    });
+    const err = await zotero.getItem('TEST0001').catch((e) => String(e));
+    expect(String(err)).not.toContain('private');
+    expect(String(err)).toContain('Zotero');
+  });
+});
+
+describe('remote transfer lifetime', () => {
+  const url = 'https://example.org/file.pdf';
+  test('upgrades the initial HTTP URL but never follows a downgrade', async () => {
+    const calls: string[] = [];
+    await expect(
+      openRemotePdf('http://example.org/file.pdf', {
+        fetch: async (target) => {
+          calls.push(target);
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'http://other.example.org/next' },
+          });
+        },
+      }),
+    ).rejects.toThrow(/HTTPS/);
+    expect(calls).toEqual([url]);
+  });
+
+  test('stops the header timer after redirects and allows a slower active body', async () => {
+    let signal: AbortSignal | null | undefined;
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const clock = spyOn(AbortSignal, 'timeout').mockImplementation(() => timeout(5));
+    try {
+      const remote = await openRemoteFile(url, {
+        headerTimeoutMs: 5,
+        idleTimeoutMs: 100,
+        fetch: async (_target, init) => {
+          signal = init?.signal;
+          return new Response(
+            new ReadableStream({
+              async start(controller) {
+                controller.enqueue(PDF);
+                await Bun.sleep(20);
+                controller.enqueue(PDF);
+                controller.close();
+              },
+            }),
+          );
+        },
+      });
+      expect((await new Response(remote.stream).arrayBuffer()).byteLength).toBe(PDF.length * 2);
+      expect(signal?.aborted).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  test('bounds the wait for final headers', async () => {
+    const result = openRemoteFile(url, {
+      headerTimeoutMs: 5,
+      fetch: async (target, init) => {
+        if (target === url)
+          return new Response(null, { status: 302, headers: { Location: '/next' } });
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(new Response(PDF)), 100);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('timeout'));
+          });
+        });
+      },
+    });
+    await expect(result).rejects.toThrow(/download|timed out/i);
+  });
+  test('cancels a stalled source while waiting for its next chunk', async () => {
+    let cancelled = false;
+    const remote = await openRemoteFile(url, {
+      idleTimeoutMs: 10,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(PDF);
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+    });
+    const read = new Response(remote.stream).arrayBuffer();
+    await expect(Promise.race([read, Bun.sleep(200)])).rejects.toThrow(/idle|timed out/i);
+    expect(cancelled).toBe(true);
+  });
+  for (const failure of ['item creation', 'ZIP rejection', 'transport holding a reader']) {
+    test(`cancels unused source data on failure during ${failure}`, async () => {
+      let cancelled = false;
+      const writer = new AttachmentWriter(
+        new ZoteroClient({
+          apiKey: 'k',
+          libraryId: 1,
+          fetch: async () =>
+            failure === 'item creation'
+              ? new Response(null, { status: 403 })
+              : jsonResponse({ success: { 0: 'FILE0001' } }),
+        }),
+        new WebDavClient({
+          url: 'https://dav.example.org',
+          username: 'u',
+          password: 'p',
+          fetch: async (_url, init) => {
+            if (failure === 'ZIP rejection') return new Response(null, { status: 403 });
+            if (init?.body instanceof ReadableStream) init.body.getReader();
+            throw new Error('closed');
+          },
+        }),
+      );
+      await expect(
+        writer.createFromStream({
+          filename: 'file.pdf',
+          body: new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        }),
+      ).rejects.toThrow();
+      expect(cancelled).toBe(true);
+    });
+  }
 });

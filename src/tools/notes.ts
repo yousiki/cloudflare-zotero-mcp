@@ -40,7 +40,7 @@ function registerNotes(server: McpServer, context: ZoteroMcpContext): void {
           .optional(),
         noteKey: z.string().optional(),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     async ({ action, itemKey, query, note, title, append, tags, raw, limit }) => {
       switch (action) {
@@ -80,7 +80,7 @@ function registerNotes(server: McpServer, context: ZoteroMcpContext): void {
           if (itemKey) payload.parentItem = itemKey;
 
           const response = await context.zotero.writeObjects('items', [payload]);
-          const summary = summarizeWrite(response, [{ label: title ?? 'note' }]);
+          const summary = summarizeWrite(response);
           assertNoFailures(summary.failures, 'creating the note');
           const key = summary.created[0] as string;
           return textResult(`Created note ${key}${itemKey ? ` on item ${itemKey}` : ''}`, {
@@ -247,7 +247,7 @@ function registerAnnotations(server: McpServer, context: ZoteroMcpContext): void
       if (comment) payload.annotationComment = comment;
 
       const response = await context.zotero.writeObjects('items', [payload]);
-      const summary = summarizeWrite(response, [{ label: `${type} on page ${page}` }]);
+      const summary = summarizeWrite(response);
       assertNoFailures(summary.failures, 'creating the annotation');
       const key = summary.created[0] as string;
 

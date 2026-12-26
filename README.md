@@ -54,7 +54,7 @@ export ZOTERO_MCP_DOMAIN=zotero-mcp.example.com
 mise exec -- bun run deploy
 
 # 3. Build the semantic index (the cron job would get there eventually).
-mise exec -- bun run scripts/get-token.ts "https://$ZOTERO_MCP_DOMAIN" --out .token
+mise exec -- bun run scripts/get-token.ts "https://$ZOTERO_MCP_DOMAIN" --write --out .token
 mise exec -- bun run scripts/reindex.ts "https://$ZOTERO_MCP_DOMAIN/mcp" "$(cat .token)" --full
 ```
 
@@ -87,12 +87,21 @@ variables — see the **[deployment guide](docs/deployment.md)**.
 | `zotero_notes` | List, search, create, update, trash notes |
 | `zotero_annotations` | List annotations; create highlights anchored to quoted text |
 | `zotero_read_attachment` | PDF text, page ranges, outline, or file status |
+| `zotero_index_attachment` | Replace the Zotero full-text index for one verified, complete PDF |
 | `zotero_put_attachment` | Upload or replace a file from a URL or base64 |
 | `zotero_delete_attachment` | Delete the attachment item and its WebDAV files |
 | `zotero_rename_attachments` | Rename via Zotero's filename template (dry run by default) |
 | `zotero_import_reference` | DOI / arXiv / ISBN → item, with an open-access PDF |
 | `zotero_find_duplicates` | Find and merge duplicates |
 | `zotero_reindex` | Submit changed items to the semantic index (asynchronous) |
+
+Use `zotero_read_attachment` for read-only access. Clients that previously sent
+`writeBackIndex` must omit it and call `zotero_index_attachment` separately to update
+Zotero's full-text index. That write requires the complete PDF and rejects page ranges.
+
+Replacing or renaming a file requires strong WebDAV ETags and MOVE. See the [size limits and recovery steps](docs/deployment.md#how-webdav-writes-work).
+When merging groups or permanently deleting items, inspect the returned keys and statuses
+before resuming an interrupted batch.
 
 Resources: `zotero://item/{key}`, `zotero://attachment/{key}` (raw file),
 `zotero://collections`, `zotero://recent`. Prompt: `literature-review`.

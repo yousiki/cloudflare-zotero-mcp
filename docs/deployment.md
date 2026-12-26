@@ -14,8 +14,13 @@ arrived on, so a token is only valid for the origin it was minted against — wh
 (`ZOTERO_MCP_DOMAIN`) rather than a value in `wrangler.jsonc` (wrangler does not expand
 environment variables there).
 
+The deployment wrapper sets both the route and the required `ZOTERO_MCP_DOMAIN` Worker
+variable. Direct deployments must pass `--var "ZOTERO_MCP_DOMAIN:$ZOTERO_MCP_DOMAIN"`
+with the exact public host. Only loopback development works without it. Native MCP clients
+may omit Origin. Browser MCP requests and consent submissions must be same-origin.
+
 Prefer not to own a domain? Set `"workers_dev": true` in `wrangler.jsonc`, ship with
-`bun x wrangler deploy`, and use `https://zotero-mcp.<subdomain>.workers.dev` as the origin
+`bun x wrangler deploy --var "ZOTERO_MCP_DOMAIN:zotero-mcp.<subdomain>.workers.dev"`, and use `https://zotero-mcp.<subdomain>.workers.dev` as the origin
 throughout. Enable exactly one of the two.
 
 ## Provisioning
@@ -107,22 +112,64 @@ a token with `bun run scripts/get-token.ts <origin> --out .token` and send it as
 `Authorization: Bearer <token>`. That script needs a TTY to prompt; in CI or an agent harness,
 set `ZOTERO_MCP_PASSWORD` or pipe the password in on stdin.
 
+Read access is required. Opt in to writes on the consent page, or add `--write` to
+the token command for write operations such as reindexing. Choose a new output filename.
+Existing tokens keep only their confirmed permissions. Reconnect to add missing scopes.
+
 ## How WebDAV writes work
 
 Zotero's `POST /items/<key>/file` upload flow is exclusive to Zotero File Storage. For WebDAV
 libraries the API instead lets you write `md5` and `mtime` directly, so an upload is:
 
 1. Create the attachment item — that allocates the key the WebDAV filenames are built from.
-2. Stream `PUT {key}.zip` (the file, stored uncompressed) and `PUT {key}.prop` (`<mtime>` + `<hash>`) to WebDAV.
-3. `PATCH` the item with `filename`, `md5` and `mtime`.
+2. Upload `{key}.zip` (the uncompressed file) and `{key}.prop` (mtime and hash) to WebDAV.
+3. Patch the item with `filename`, `md5` and `mtime`.
 
-The order matters: if step 2 fails, the item is simply left without a hash, which Zotero reads
-as "not uploaded yet" rather than as a broken attachment. Reads go the other way and skip the
-bookkeeping entries (`.zotero-ft-cache`, `.zotero-ft-info`) that Zotero packs into the archive.
+URL uploads and replacements stream up to 95 MiB. Downloads use HTTPS, upgrading an initial HTTP link
+before making any request. A 30-second deadline covers redirects and response headers.
+Each subsequent read has a 30-second idle timeout. For `base64Data` the entire MCP request
+must fit in 4 MiB, so the decoded file must be smaller than 3 MiB.
 
-OA PDFs of roughly 50–100 MB are streamed through the Worker: the isolate never holds the PDF
-and the zip at the same time. The cap is 95 MB so the stored zip still fits under the 100 MB
-request-body limit. `base64Data` uploads stay at 40 MB because that payload is already in memory.
+**Replacing and renaming.** The Worker checks the item version, the original ZIP's
+strong ETag and the file checksum before opening a replacement URL. Replacements keep
+the existing name unless you supply `filename`. Renaming streams the file again.
+These operations support one file up to 95 MiB inside a ZIP up to
+96 MiB, including Desktop cache entries. The archive must use a standard ZIP directory
+in the last 128 KiB and a stored or DEFLATE-compressed file. Use Zotero Desktop for
+larger or unsupported archives. When reading attachments, the ZIP and the combined
+size of its extracted files must each fit within 64 MiB.
+
+The rename preview requests the ZIP directory. It reports `too large` for files or archives
+above the limits and `size unverified` if the size cannot be checked cheaply. A server that
+ignores ranges can require another full read when applying a change.
+
+Each Worker isolate handles one upload, replacement or rename at a time. Retry after
+the active transfer finishes. If interrupted, the next request can reclaim the slot
+after five minutes without progress. WebDAV waits up to 60 seconds for response
+headers or the next block of data. Upload progress restarts the response timer.
+
+**WebDAV requirements.** Give the account permission to read, create, update, move and
+delete files in the Zotero directory. Keep enough space for both ZIPs. The server and proxy
+must preserve strong ETags, support HEAD with the stored size, honor create-only PUT and
+support MOVE with the Overwrite header. The Worker uploads to a unique temporary ZIP,
+checks its length and revision, and rechecks the item and original ETag before MOVE.
+It never falls back to overwriting an existing ZIP with PUT. Avoid editing the same file
+during a transfer. A change between the final check and MOVE can still race with the update.
+
+**Recovery.** MOVE, the `.prop` upload and the Zotero update are separate steps. If MOVE
+has an uncertain outcome, the Worker checks both paths before continuing. It retries
+transient `.prop` failures a limited number of times. If an operation stops, check the
+reported key and completed steps before retrying. Keep any named `mcp-<key>-<uuid>.zip`
+until the final ZIP, sidecar and item agree. Some servers remove the destination before
+renaming the source. If the destination is missing, immediately save the temporary ZIP
+elsewhere before Desktop can clean up old orphaned files. A stopped Worker may leave
+a temporary file even when it cannot report its name.
+
+After checking the item and securing a known good copy, explicitly set `confirmRepair: true`
+with `replaceAttachmentKey` in `zotero_put_attachment` to re-upload a missing file or one
+with a missing or mismatched checksum. Missing ZIPs use MOVE with overwrite disabled.
+All existing ZIPs require strong ETags. Unreadable archives
+and multi-file snapshots require manual recovery.
 
 Cloudflare HTTP 530 on a WebDAV PUT is Origin DNS. A Worker `fetch` to an orange-cloud Tunnel
 hostname often 530s, especially with smart placement. Keep WebDAV public via Tunnel, but

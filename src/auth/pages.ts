@@ -14,7 +14,8 @@ export function htmlResponse(body: string, status = 200): Response {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      'Referrer-Policy': 'no-referrer',
+      // Preserve the Origin of the same-site consent POST without sending a referrer to the client.
+      'Referrer-Policy': 'same-origin',
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
       // No form-action: browsers apply it to the *redirect* that follows a form
@@ -60,13 +61,13 @@ export interface ConsentView {
 
 const SCOPE_COPY: Record<string, { title: string; detail: string; icon: string }> = {
   [SCOPE_READ]: {
-    title: 'Read your library',
-    detail: 'Search and read items, collections, tags, notes and the text of attachments.',
+    title: 'Read your library (required)',
+    detail: 'Search and read items, collections, tags, notes and attachment files.',
     icon: 'book',
   },
   [SCOPE_WRITE]: {
     title: 'Change your library',
-    detail: 'Create, edit and delete items, notes and collections, and upload attachment files.',
+    detail: 'Create, edit, merge or permanently delete items, replace files and update indexes.',
     icon: 'pencil',
   },
 };
@@ -85,7 +86,7 @@ export function consentPage(view: ConsentView): string {
             <span class="perm-title">${escapeHtml(copy.title)}</span>
             <span class="perm-detail">${escapeHtml(copy.detail)} <code>${escapeHtml(scope)}</code></span>
           </span>
-          <input class="switch" type="checkbox" id="${id}" name="scope" value="${escapeHtml(scope)}"${checked}>
+          <input class="switch" type="checkbox" id="${id}" name="scope" value="${escapeHtml(scope)}"${checked}${scope === SCOPE_READ ? ' required' : ''}>
         </label>
       </li>`;
     })
@@ -93,7 +94,7 @@ export function consentPage(view: ConsentView): string {
 
   const note = view.scopeOmitted
     ? `<p class="hint">${client} did not name the access it wants, so both are offered.
-         Turn off <strong>Change your library</strong> to keep this connection read-only.</p>`
+         Leave <strong>Change your library</strong> off for read-only access.</p>`
     : '';
 
   const error = view.error
@@ -128,8 +129,8 @@ export function consentPage(view: ConsentView): string {
           </div>
 
           <div class="actions">
-            <button type="submit" name="decision" value="deny" class="btn btn-ghost" formnovalidate>Cancel</button>
             <button type="submit" name="decision" value="approve" class="btn btn-primary">Allow access</button>
+            <button type="submit" name="decision" value="deny" class="btn btn-ghost" formnovalidate>Cancel</button>
           </div>
         </form>
 

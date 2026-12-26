@@ -103,7 +103,7 @@ describe('ZoteroClient', () => {
     expect(request?.headers['if-unmodified-since-version']).toBe('7');
   });
 
-  test('surfaces other failures with status and body', async () => {
+  test('surfaces other failures with the response status', async () => {
     const stub = stubFetch([
       route('GET', '/users/1/items/NOPE', () => new Response('Not found', { status: 404 })),
     ]);

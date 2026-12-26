@@ -109,7 +109,7 @@ export function registerCollectionTools(server: McpServer, context: ZoteroMcpCon
           const payload: Record<string, unknown> = { name };
           if (parentCollection) payload.parentCollection = parentCollection;
           const response = await context.zotero.writeObjects('collections', [payload]);
-          const summary = summarizeWrite(response, [{ label: name }]);
+          const summary = summarizeWrite(response);
           assertNoFailures(summary.failures, 'creating the collection');
           const key = summary.created[0] as string;
           return textResult(`Created collection "${name}" (key: ${key})`, {
@@ -153,10 +153,7 @@ export function registerCollectionTools(server: McpServer, context: ZoteroMcpCon
             payloads.push({ key, version: item.version, collections: next });
           }
           const response = await context.zotero.writeObjects('items', payloads);
-          const summary = summarizeWrite(
-            response,
-            itemKeys.map((key) => ({ label: key })),
-          );
+          const summary = summarizeWrite(response);
           assertNoFailures(summary.failures, `${action} on ${collectionKey}`);
           return textResult(
             `${action === 'addItems' ? 'Added' : 'Removed'} ${itemKeys.length} item(s) ${

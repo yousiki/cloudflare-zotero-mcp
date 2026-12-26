@@ -1,10 +1,18 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { effectiveScopes } from '../src/context.js';
 import type { Env } from '../src/env.js';
 
-// The OAuth provider package reaches for the workerd-only `cloudflare:workers`
-// module at import time, which bun cannot resolve. The handler itself only
-// needs the runtime to exist, not to work.
-mock.module('cloudflare:workers', () => ({ WorkerEntrypoint: class {} }));
+// Only the workerd base class needs a stand-in. The provider creates the
+// actual API entrypoint with the context it populated from the bearer token.
+mock.module('cloudflare:workers', () => ({
+  WorkerEntrypoint: class {
+    constructor(
+      readonly ctx: ExecutionContext,
+      readonly env: Env,
+    ) {}
+  },
+}));
 const { authorizationHandler } = await import('../src/auth/handler.js');
 
 const CLIENT_REDIRECT = 'http://localhost:57321/callback';
@@ -25,8 +33,15 @@ const noScopeProvider = {
 
 class FakeKv {
   readonly store = new Map<string, string>();
-  async get(key: string) {
-    return this.store.get(key) ?? null;
+  async list({ prefix }: { prefix: string }) {
+    const keys = [...this.store.keys()]
+      .filter((key) => key.startsWith(prefix))
+      .map((name) => ({ name }));
+    return { keys, list_complete: true };
+  }
+  async get(key: string, options?: { type: string }) {
+    const value = this.store.get(key);
+    return value && options?.type === 'json' ? JSON.parse(value) : (value ?? null);
   }
   async put(key: string, value: string) {
     this.store.set(key, value);
@@ -64,12 +79,13 @@ const authorizeUrl =
   'https://zotero-mcp.example.com/authorize?response_type=code&client_id=client-123';
 
 function approvalRequest(password: string, scopes: string[] = ['zotero:read', 'zotero:write']) {
-  const form = new URLSearchParams({ password });
+  const form = new URLSearchParams({ password, decision: 'approve' });
   for (const scope of scopes) form.append('scope', scope);
   return new Request(authorizeUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: new URL(authorizeUrl).origin,
       'CF-Connecting-IP': '203.0.113.1',
     },
     body: form,
@@ -91,6 +107,7 @@ describe('authorization page', () => {
 
     expect(response.status).toBe(200);
     expect(body).toContain('type="password"');
+    expect(body.match(/<button type="submit"[^>]+>/)?.[0]).toContain('value="approve"');
     expect(body).toContain('Claude Code');
     expect(body).toContain('zotero:write');
   });
@@ -136,17 +153,19 @@ describe('authorization page', () => {
     } as unknown as Partial<Env>);
 
     const page = await (await handle(new Request(authorizeUrl), env)).text();
-    expect(page).toContain('value="zotero:write"');
+    expect(page).toContain('value="zotero:write">');
     expect(page).toContain('did not name the access it wants');
 
     await handle(approvalRequest('correct horse battery staple'), env);
     expect(granted.scope).toEqual(['zotero:read', 'zotero:write']);
   });
 
-  test('unticking everything yields read-only, not the default', async () => {
+  test('requires read consent', async () => {
     const { env, granted } = fakeEnv();
-    await handle(approvalRequest('correct horse battery staple', []), env);
-    expect(granted.scope).toEqual(['zotero:read']);
+    for (const checked of [[], ['zotero:write']]) {
+      expect((await handle(approvalRequest(env.AUTH_PASSWORD, checked), env)).status).toBe(400);
+      expect(granted.scope).toBeUndefined();
+    }
   });
 
   test('never grants a scope the client did not request', async () => {
@@ -197,7 +216,10 @@ describe('authorization page', () => {
     const response = await handle(
       new Request(authorizeUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          Origin: new URL(authorizeUrl).origin,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
         body: form,
       }),
       env,
@@ -247,4 +269,248 @@ describe('authorization page', () => {
     expect(body).toContain('"authPassword":true');
     expect(body).not.toContain('correct horse battery staple');
   });
+});
+
+describe('consent choices', () => {
+  test('offers the requested scopes and defaults to reading for both registration methods', async () => {
+    for (const clientId of ['client-123', 'https://client.example.org/client.json']) {
+      for (const scope of [['zotero:read'], AUTH_REQUEST.scope, [], ['zotero:write']]) {
+        const { env, granted } = fakeEnv();
+        Object.assign(env.OAUTH_PROVIDER, {
+          parseAuthRequest: async () => ({ ...AUTH_REQUEST, clientId, scope }),
+        });
+        const response = await handle(new Request(authorizeUrl), env);
+        const html = await response.text();
+        if (scope.length && !scope.includes('zotero:read')) {
+          expect(response.status).toBe(400);
+          await handle(approvalRequest(env.AUTH_PASSWORD), env);
+          expect(granted.scope).toBeUndefined();
+          continue;
+        }
+        expect(html).toContain('value="zotero:read" checked');
+        expect(html).not.toContain('value="zotero:write" checked');
+        expect(html.includes('value="zotero:write"')).toBe(scope.length !== 1);
+        await handle(approvalRequest(env.AUTH_PASSWORD), env);
+        expect(granted.scope).toEqual(scope.length === 1 ? scope : AUTH_REQUEST.scope);
+      }
+    }
+  });
+  test('requires an explicit decision on a same-origin form', async () => {
+    for (const [origin, decision] of [
+      ['', 'approve'],
+      ['null', 'approve'],
+      ['https://other.example.org', 'approve'],
+      [new URL(authorizeUrl).origin, ''],
+      [new URL(authorizeUrl).origin, 'other'],
+    ] as const) {
+      const { env, granted } = fakeEnv();
+      const response = await handle(
+        new Request(authorizeUrl, {
+          method: 'POST',
+          headers: origin ? { Origin: origin } : {},
+          body: new URLSearchParams({
+            password: env.AUTH_PASSWORD,
+            scope: 'zotero:read',
+            decision,
+          }),
+        }),
+        env,
+      );
+      expect(response.status).toBe(decision === 'approve' ? 403 : 400);
+      expect(granted.scope).toBeUndefined();
+    }
+  });
+});
+
+describe('resource permissions', () => {
+  test('uses the token scope and limits older grants to known rights', async () => {
+    const read = ['zotero:read'];
+    const full = [...read, 'zotero:write'];
+    expect(effectiveScopes(full, full)).toEqual(full);
+    expect(effectiveScopes(read, full)).toEqual(read);
+    expect(effectiveScopes(full, read)).toEqual(read);
+    expect(effectiveScopes(full, undefined)).toEqual(read);
+    expect(effectiveScopes(full, [])).toEqual(read);
+    expect(effectiveScopes([], full)).toEqual([]);
+    expect(effectiveScopes(['zotero:write'], full)).toEqual([]);
+    expect(effectiveScopes(undefined, full)).toEqual([]);
+  });
+});
+
+describe('worker origin', () => {
+  const domain = 'library.example.org';
+  test('checks the public host before discovery and MCP dispatch', async () => {
+    const { default: worker } = await import('../src/index.js');
+    const { env } = fakeEnv();
+    const ctx = {} as ExecutionContext;
+    const call = (host: string, origin?: string, expected: string | undefined = domain) =>
+      worker.fetch(
+        new Request(`https://${domain}/mcp`, {
+          method: 'POST',
+          headers: { Host: host, ...(origin !== undefined ? { Origin: origin } : {}) },
+        }),
+        { ...env, ZOTERO_MCP_DOMAIN: expected },
+        ctx,
+      );
+    expect((await call(domain)).status).toBe(401);
+    expect((await call(`${domain.toUpperCase()}:443`)).status).toBe(401);
+    for (const suffix of [':', ':80', ':8443', ':443:443', '/', '@host', '?x', ', other']) {
+      expect((await call(domain + suffix)).status).toBe(403);
+    }
+    expect((await call(domain, `https://${domain}`)).status).toBe(401);
+    for (const bad of [
+      'null',
+      'http://library.example.org',
+      'https://other.example.org',
+      'https://library.example.org/',
+    ]) {
+      expect((await call(domain, bad)).status).toBe(403);
+    }
+    expect((await call('other.example.org')).status).toBe(403);
+    expect((await call(domain, undefined, 'other.example.org')).status).toBe(403);
+    expect((await call(domain, undefined, '')).status).toBe(403);
+  });
+});
+
+describe('worker token permissions', () => {
+  const domain = 'tokens.example.org';
+  const origin = `https://${domain}`;
+  const resource = `${origin}/mcp`;
+  const scope = AUTH_REQUEST.scope.join(' ');
+
+  async function register() {
+    const { default: worker } = await import('../src/index.js');
+    const env = {
+      ZOTERO_MCP_DOMAIN: domain,
+      ZOTERO_LIBRARY_ID: '1',
+      ZOTERO_API_KEY: 'local',
+      AUTH_PASSWORD: 'local',
+      CACHE_KV: new FakeKv(),
+      OAUTH_KV: new FakeKv(),
+    } as unknown as Env;
+    const send = (path: string, init?: RequestInit) => {
+      const request = new Request(new URL(path, origin), init);
+      request.headers.set('Host', domain);
+      return worker.fetch(request, { ...env }, { waitUntil() {} } as unknown as ExecutionContext);
+    };
+    const response = await send('/oauth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Local test',
+        redirect_uris: [CLIENT_REDIRECT],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+        scope,
+      }),
+    });
+    expect(response.status).toBe(201);
+    const { client_id } = (await response.json()) as { client_id: string };
+    const verifier = 'v'.repeat(48);
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+    const params = new URLSearchParams({
+      client_id,
+      redirect_uri: CLIENT_REDIRECT,
+      response_type: 'code',
+      state: 'example',
+      code_challenge_method: 'S256',
+      code_challenge: Buffer.from(hash).toString('base64url'),
+      resource,
+    });
+    const approve = (path: string) => {
+      const body = new URLSearchParams({ password: env.AUTH_PASSWORD, decision: 'approve' });
+      for (const value of AUTH_REQUEST.scope) body.append('scope', value);
+      return send(path, { method: 'POST', headers: { Origin: origin }, body });
+    };
+    const token = async (grant: Record<string, string>) => {
+      const response = await send('/oauth/token', {
+        method: 'POST',
+        body: new URLSearchParams({ client_id, resource, ...grant }),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as {
+        access_token: string;
+        refresh_token: string;
+        scope: string;
+      };
+    };
+    return { send, approve, token, verifier, path: `/authorize?${params}` };
+  }
+
+  test('rejects empty and repeated scope on both consent requests', async () => {
+    const { send, path, approve } = await register();
+    for (const suffix of ['&scope=', '&scope=zotero:read&scope=zotero:write']) {
+      for (const dispatch of [send, approve]) {
+        const response = await dispatch(path + suffix);
+        expect(response.status).toBe(400);
+        expect(response.headers.has('Location')).toBe(false);
+      }
+    }
+  });
+
+  for (const phase of ['exchange', 'refresh']) {
+    test(`applies narrower access at ${phase} to MCP requests`, async () => {
+      const writes: string[] = [];
+      const upstream = spyOn(globalThis, 'fetch').mockImplementation(
+        Object.assign(
+          async (_url: RequestInfo | URL, init?: { method?: string }) => {
+            if (init?.method && init.method !== 'GET') writes.push(init.method);
+            return Response.json({ success: { 0: 'BOOK0001' }, unchanged: {}, failed: {} });
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      );
+      try {
+        const { send, path, approve, token, verifier } = await register();
+        const authorization = `${path}&scope=${encodeURIComponent(scope)}`;
+        expect((await send(authorization)).status).toBe(200);
+        const approved = await approve(authorization);
+        expect(approved.status).toBe(303);
+        const code = new URL(approved.headers.get('Location') ?? '').searchParams.get('code');
+        expect(code).toBeTruthy();
+        const exercise = async (access: string, writable: boolean) => {
+          const client = new Client({ name: 'local', version: '1' });
+          try {
+            await client.connect(
+              new StreamableHTTPClientTransport(new URL(resource), {
+                requestInit: { headers: { Authorization: `Bearer ${access}` } },
+                fetch: (url, init) => send(String(url), init),
+              }),
+            );
+            expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+            const result = await client.callTool({
+              name: 'zotero_create_items',
+              arguments: { items: [{ itemType: 'book' }] },
+            });
+            expect(writes.splice(0)).toEqual(writable ? ['POST'] : []);
+            expect(Boolean(result.isError)).toBe(!writable);
+            if (!writable) expect(JSON.stringify(result.content)).toContain('zotero:write');
+          } finally {
+            await client.close();
+          }
+        };
+        let tokens = await token({
+          grant_type: 'authorization_code',
+          code: code as string,
+          code_verifier: verifier,
+          redirect_uri: CLIENT_REDIRECT,
+          scope: phase === 'exchange' ? 'zotero:read' : scope,
+        });
+        if (phase === 'refresh') {
+          expect(tokens.scope).toBe(scope);
+          await exercise(tokens.access_token, true);
+          tokens = await token({
+            grant_type: 'refresh_token',
+            refresh_token: tokens.refresh_token,
+            scope: 'zotero:read',
+          });
+        }
+        expect(tokens.scope).toBe('zotero:read');
+        await exercise(tokens.access_token, false);
+      } finally {
+        upstream.mockRestore();
+      }
+    });
+  }
 });

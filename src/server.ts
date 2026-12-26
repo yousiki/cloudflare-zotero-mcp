@@ -1,6 +1,6 @@
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import type { ZoteroMcpContext } from './context.js';
+import { assertReadable, type ZoteroMcpContext } from './context.js';
 import { formatCollectionTree, formatItemDetail, itemSummary } from './core/format/items.js';
 import { base64Encode } from './core/http.js';
 import { registerAttachmentTools } from './tools/attachments.js';
@@ -31,6 +31,7 @@ immediately, but they only appear in Zotero Desktop after its next sync.`;
  * stateless, so nothing here may outlive the request that created it.
  */
 export function createServer(context: ZoteroMcpContext): McpServer {
+  assertReadable(context);
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION, title: 'Zotero (WebDAV)' },
     {

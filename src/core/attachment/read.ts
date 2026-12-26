@@ -25,6 +25,8 @@ export interface AttachmentFile {
   data: Uint8Array;
   /** True when the file's MD5 disagrees with the Zotero item's recorded hash. */
   hashMismatch: boolean;
+  singleFile: boolean;
+  etag?: string;
 }
 
 export interface ReadTextOptions {
@@ -33,8 +35,6 @@ export interface ReadTextOptions {
   maxPages?: number;
   /** Skip Zotero's server-side index and always read the real file. */
   forceFile?: boolean;
-  /** Push extracted text back to Zotero's index so other clients benefit. */
-  writeBackIndex?: boolean;
 }
 
 export interface AttachmentText {
@@ -111,14 +111,18 @@ export class AttachmentReader {
       );
     }
 
-    const zipped = await this.webdav.getZip(attachment.key);
+    const zipped = await this.webdav.getArchive(attachment.key);
     if (!zipped) {
       throw new AttachmentError(
         `No file for attachment ${attachment.key} on WebDAV. Sync Zotero Desktop so it uploads the file, then retry.`,
       );
     }
 
-    const { filename, data } = unzipAttachment(zipped, attachment.data.filename);
+    const { filename, data, singleFile } = unzipAttachment(
+      zipped.bytes,
+      attachment.data.filename,
+      this.webdav.maxDownloadBytes,
+    );
     const actualMd5 = await md5Hex(data);
     const expected = attachment.data.md5;
 
@@ -127,7 +131,9 @@ export class AttachmentReader {
       filename: attachment.data.filename ?? filename,
       contentType: attachment.data.contentType ?? guessContentType(filename),
       data,
-      hashMismatch: Boolean(expected) && expected !== actualMd5,
+      singleFile,
+      etag: zipped.etag,
+      hashMismatch: Boolean(expected) && expected?.toLowerCase() !== actualMd5,
     };
   }
 
@@ -160,19 +166,32 @@ export class AttachmentReader {
     const result = await this.extractText(file, options);
 
     await this.cache?.put(cacheKey, JSON.stringify(result), 60 * 60 * 24 * 30);
-
-    if (options.writeBackIndex && wantsWholeDocument && result.text && result.totalPages) {
-      // Best effort: a failure here must not fail the read.
-      await this.zotero
-        .putFulltext(attachment.key, {
-          content: result.text,
-          indexedPages: result.pages?.length ?? result.totalPages,
-          totalPages: result.totalPages,
-        })
-        .catch(() => undefined);
-    }
-
     return result;
+  }
+
+  /** Always verify a fresh, complete PDF before replacing its full-text index. */
+  async indexAttachment(itemKey: string, maxPages: number) {
+    const attachment = await this.resolveAttachment(itemKey);
+    const file = await this.download(attachment);
+    const result = await this.extractText(file, { maxPages });
+    if (
+      !result.text.trim() ||
+      !result.totalPages ||
+      result.truncated ||
+      result.pages?.length !== result.totalPages ||
+      !result.pages.every((page, i) => page === i + 1)
+    ) {
+      throw new AttachmentError(
+        'Only a complete PDF with a verified checksum can update the index.',
+      );
+    }
+    await verifyCurrentAttachment(this.zotero, file);
+    await this.zotero.putFulltext(attachment.key, {
+      content: result.text,
+      indexedPages: result.totalPages,
+      totalPages: result.totalPages,
+    });
+    return { attachmentKey: attachment.key, indexedPages: result.totalPages };
   }
 
   private async extractText(
@@ -252,4 +271,35 @@ function stripHtml(html: string): string {
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** Keep the version we downloaded. A later version cannot validate those bytes. */
+export async function verifyCurrentAttachment(
+  zotero: ZoteroClient,
+  file: AttachmentFile,
+): Promise<void> {
+  const { attachment } = file;
+  if (!file.singleFile || file.hashMismatch || !attachment.data.md5) {
+    throw new AttachmentError(
+      'A single stored file with a matching checksum and version is required.',
+    );
+  }
+  await verifyAttachmentVersion(zotero, attachment);
+}
+
+export async function verifyAttachmentVersion(zotero: ZoteroClient, attachment: ZoteroItem) {
+  if (!Number.isInteger(attachment.version) || attachment.version < 1 || attachment.data.deleted)
+    throw new AttachmentError('A current attachment version is required.');
+  const latest = await zotero.getItem(attachment.key);
+  if (
+    latest.key !== attachment.key ||
+    latest.version !== attachment.version ||
+    latest.data.md5 !== attachment.data.md5 ||
+    latest.data.linkMode !== attachment.data.linkMode ||
+    latest.data.filename !== attachment.data.filename ||
+    latest.data.deleted ||
+    latest.data.itemType !== 'attachment'
+  ) {
+    throw new AttachmentError('Attachment changed. Read it again before writing.');
+  }
 }
