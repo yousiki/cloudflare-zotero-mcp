@@ -889,13 +889,13 @@ test('explains the file and ZIP limits in both rename previews without reading o
     });
     expect(result.structuredContent).toMatchObject({
       applied: false,
-      planned: [{ status: expect.stringContaining('too large') }],
-      note: expect.stringContaining('95 MiB'),
+      planned: [{ status: 'too large' }],
     });
-    for (const output of [result.content, result.structuredContent]) {
-      expect(JSON.stringify(output)).toContain('95 MiB');
-      expect(JSON.stringify(output)).toContain('96 MiB');
-      expect(JSON.stringify(output)).toContain('reject');
+    const preview = result.structuredContent as { note?: string } | undefined;
+    for (const output of [JSON.stringify(result.content), preview?.note]) {
+      expect(output).toContain('95 MiB');
+      expect(output).toContain('96 MiB');
+      expect(output).toContain('reject');
     }
     expect(files).toEqual(['GET']);
     expect(f.changes).toEqual([]);
