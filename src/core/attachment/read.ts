@@ -118,7 +118,11 @@ export class AttachmentReader {
       );
     }
 
-    const { filename, data, singleFile } = unzipAttachment(zipped.bytes, attachment.data.filename);
+    const { filename, data, singleFile } = unzipAttachment(
+      zipped.bytes,
+      attachment.data.filename,
+      this.webdav.maxDownloadBytes,
+    );
     const actualMd5 = await md5Hex(data);
     const expected = attachment.data.md5;
 

@@ -21,6 +21,7 @@ export interface Archive {
 }
 
 export class ArchiveWriteError extends Error {}
+type Progress = () => void;
 
 function strongETag(response: Response) {
   const value = response.headers.get('ETag');
@@ -60,6 +61,8 @@ export interface WebDavClientOptions {
   password: string;
   fetch?: FetchLike;
   maxRetries?: number;
+  /** Maximum wait for headers or the next block, in milliseconds. */
+  timeoutMs?: number;
   /** Refuse to buffer archives larger than this (default 64 MiB). */
   maxDownloadBytes?: number;
   /**
@@ -75,7 +78,8 @@ export class WebDavClient {
   private readonly doFetch: FetchLike;
   private readonly limiter = new Limiter(3);
   private readonly maxRetries: number;
-  private readonly maxDownloadBytes: number;
+  readonly maxDownloadBytes: number;
+  private readonly timeoutMs: number;
   private readonly resolveOverride?: string;
 
   constructor(options: WebDavClientOptions) {
@@ -86,6 +90,7 @@ export class WebDavClient {
     this.auth = basicAuthHeader(options.username, options.password);
     this.doFetch = options.fetch ?? ((input, init) => fetch(input, init));
     this.maxRetries = options.maxRetries ?? 3;
+    this.timeoutMs = options.timeoutMs ?? 60_000;
     this.maxDownloadBytes = options.maxDownloadBytes ?? 64 * 1024 * 1024;
     this.resolveOverride = options.resolveOverride;
   }
@@ -94,11 +99,92 @@ export class WebDavClient {
     return `${this.baseUrl}/${encodeURIComponent(name)}`;
   }
 
+  // Time only pending reads. Downstream backpressure is not a download stall.
+  private download(body: ReadableStream<Uint8Array>, progress?: Progress) {
+    const reader = blockReader(body);
+    const timeout = this.timeoutMs;
+    return new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          let expired = false;
+          const timer = setTimeout(() => {
+            expired = true;
+            void reader.cancel().catch(() => undefined);
+          }, timeout);
+          try {
+            const { value, done } = await reader.read();
+            if (expired) throw new Error('WebDAV download timed out waiting for data.');
+            if (done) controller.close();
+            else {
+              if (value.length) progress?.();
+              controller.enqueue(value);
+            }
+          } catch (error) {
+            void reader.cancel().catch(() => undefined);
+            throw error;
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        cancel: () => reader.cancel(),
+      },
+      { highWaterMark: 0 },
+    );
+  }
+
+  private async request(url: string, init: RequestInit, progress?: Progress) {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // A PUT can take much longer than the header timeout. Restart the wait
+    // each time fetch consumes another block, including the end of the body.
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => abort.abort(), this.timeoutMs);
+    };
+    const reader = init.body instanceof ReadableStream ? init.body.getReader() : undefined;
+    if (reader) {
+      init.body = new ReadableStream(
+        {
+          async pull(controller) {
+            const { value, done } = await reader.read();
+            if (timer === undefined) {
+              controller.error(new Error('WebDAV upload interrupted.'));
+              return;
+            }
+            if (done || value.byteLength) {
+              progress?.();
+              reset();
+            }
+            if (done) controller.close();
+            else controller.enqueue(value);
+          },
+          cancel: () => reader.cancel(),
+        },
+        { highWaterMark: 0 },
+      );
+    }
+    init.signal = abort.signal;
+    const deadline = new Promise<never>((_, reject) => {
+      abort.signal.addEventListener('abort', () => reject(new Error('WebDAV request timed out.')));
+    });
+    reset();
+    try {
+      const response = this.doFetch(url, init).catch(() => {
+        throw new Error('WebDAV request failed. Check connectivity and try again.');
+      });
+      return await Promise.race([response, deadline]);
+    } finally {
+      clearTimeout(timer);
+      timer = undefined;
+      void reader?.cancel().catch(() => undefined);
+    }
+  }
+
   private async send(
     url: string,
     init: RequestInit & { method: string },
     allowedStatuses: number[] = [],
-    options: { retry?: boolean } = {},
+    options: { retry?: boolean; progress?: Progress } = {},
   ): Promise<Response> {
     const retry = options.retry ?? true;
     let attempt = 0;
@@ -111,11 +197,10 @@ export class WebDavClient {
           resolveOverride: this.resolveOverride,
         };
       }
-      const response = await this.limiter.run(() =>
-        this.doFetch(url, requestInit).catch(() => {
-          throw new Error('WebDAV request failed. Check connectivity and try again.');
-        }),
-      );
+      const response = await this.limiter.run(() => {
+        options.progress?.();
+        return this.request(url, requestInit, options.progress);
+      });
       // Only successful GETs have a body the caller will consume.
       if (!response.ok || init.method !== 'GET')
         await response.body?.cancel().catch(() => undefined);
@@ -126,6 +211,7 @@ export class WebDavClient {
           (response.status >= 500 && response.status < 600 && response.status !== 530));
       if (retryable && attempt < this.maxRetries) {
         const retryAfter = parseRetryAfter(response.headers.get('Retry-After'));
+        if (retryAfter > 60) throw new WebDavError(response.status, init.method);
         await sleep(retryAfter > 0 ? retryAfter * 1000 : 2 ** attempt * 400);
         attempt++;
         continue;
@@ -160,7 +246,7 @@ export class WebDavClient {
 
   /** Ask for just the central directory. If ranges are ignored, retain a
    * bounded suffix and fetch the same revision again for the payload. */
-  async inspectZip(key: string, preview = false) {
+  async inspectZip(key: string, preview = false, progress?: Progress) {
     const response = await this.send(
       this.url(`${key}.zip`),
       {
@@ -168,12 +254,13 @@ export class WebDavClient {
         headers: { Range: `bytes=-${DIRECTORY_BYTES}`, 'Cache-Control': 'no-cache' },
       },
       [404],
+      { progress },
     );
     if (response.status === 404) return null;
     const etag = strongETag(response);
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
     const total = range ? Number(range[3]) : contentLength(response);
-    const reader = response.body && blockReader(response.body);
+    const reader = response.body && this.download(response.body, progress).getReader();
     const tooLarge = () => new WebDavError(413, 'GET', 'Archive exceeds the ZIP size limit.');
     try {
       if ((total ?? 0) > MAX_REWRITE_ZIP_BYTES) throw tooLarge();
@@ -209,7 +296,7 @@ export class WebDavClient {
       const entry = attachmentEntry(bytes, length);
       const open = async () => {
         if (length <= tail.length) return streamAttachment(new Blob([bytes]).stream(), entry);
-        const archive = await this.openArchive(key);
+        const archive = await this.openArchive(key, progress);
         if (
           !archive?.body ||
           archive.etag !== etag ||
@@ -226,11 +313,12 @@ export class WebDavClient {
     }
   }
 
-  private async openArchive(key: string) {
+  private async openArchive(key: string, progress?: Progress) {
     const response = await this.send(
       this.url(`${key}.zip`),
       { method: 'GET', headers: { 'Cache-Control': 'no-cache' } },
       [404],
+      { progress },
     );
     if (response.status === 404) return null;
     if (response.status !== 200 || response.headers.has('Content-Range')) {
@@ -238,7 +326,11 @@ export class WebDavClient {
       throw new WebDavError(response.status, 'GET', 'Expected the entire archive.');
     }
 
-    return { body: response.body, etag: strongETag(response), declared: contentLength(response) };
+    return {
+      body: response.body && this.download(response.body, progress),
+      etag: strongETag(response),
+      declared: contentLength(response),
+    };
   }
 
   async getArchive(key: string): Promise<Archive | null> {
@@ -259,10 +351,16 @@ export class WebDavClient {
     return { bytes, etag: response.etag };
   }
 
-  private async propText(key: string): Promise<string | null> {
-    const response = await this.send(this.url(`${key}.prop`), { method: 'GET' }, [404]);
+  private async propText(key: string, progress?: Progress): Promise<string | null> {
+    const response = await this.send(this.url(`${key}.prop`), { method: 'GET' }, [404], {
+      progress,
+    });
     if (response.status === 404 || !response.body) return null;
-    const bytes = await readBounded(response.body, 64 * 1024, () => new WebDavError(413, 'GET'));
+    const bytes = await readBounded(
+      this.download(response.body, progress),
+      64 * 1024,
+      () => new WebDavError(413, 'GET'),
+    );
     return new TextDecoder().decode(bytes);
   }
 
@@ -272,7 +370,12 @@ export class WebDavClient {
   }
 
   /** PUT is always create-only. A streamed source cannot be replayed. */
-  async putZip(key: string, body: Uint8Array | ReadableStream<Uint8Array>, contentLength?: number) {
+  async putZip(
+    key: string,
+    body: Uint8Array | ReadableStream<Uint8Array>,
+    contentLength?: number,
+    progress?: Progress,
+  ) {
     const headers: Record<string, string> = {
       'Content-Type': 'application/zip',
       'If-None-Match': '*',
@@ -282,16 +385,17 @@ export class WebDavClient {
       this.url(`${key}.zip`),
       { method: 'PUT', headers, body: body as BodyInit },
       [],
-      { retry: false },
+      { retry: false, progress },
     );
     return strongETag(response);
   }
 
-  private async statZip(key: string) {
+  private async statZip(key: string, progress?: Progress) {
     const response = await this.send(
       this.url(`${key}.zip`),
       { method: 'HEAD', headers: { 'Cache-Control': 'no-cache' } },
       [404],
+      { progress },
     );
     if (response.status === 404) return null;
     if (response.status !== 200 || response.headers.has('Content-Range'))
@@ -305,6 +409,7 @@ export class WebDavClient {
     key: string,
     previous: string | null,
     upload: (stage: string) => Promise<{ length: number; etag?: string }>,
+    progress?: Progress,
   ) {
     const stage = `mcp-${key}-${crypto.randomUUID()}`;
     const url = this.url(`${stage}.zip`);
@@ -316,7 +421,8 @@ export class WebDavClient {
       let cleanup = '';
       try {
         const response = await this.send(url, { method: 'DELETE' }, [404], { retry: false });
-        if (![200, 204, 404].includes(response.status)) throw new Error();
+        if (response.status === 404) cleanup = ` Check for a late upload at ${stage}.zip.`;
+        else if (![200, 204].includes(response.status)) throw new Error();
       } catch {
         cleanup = ` Cleanup unconfirmed. Check ${stage}.zip.`;
       }
@@ -327,12 +433,12 @@ export class WebDavClient {
       if (error instanceof WebDavError && error.status === 412) throw error;
       return discard(error);
     });
-    const staged = await this.statZip(stage).catch(discard);
+    const staged = await this.statZip(stage, progress).catch(discard);
     if (sent.etag && staged?.etag && sent.etag !== staged.etag)
       throw new ArchiveWriteError(`ZIP not published. Temporary file changed. Check ${stage}.zip.`);
     if (!staged?.etag || staged.size !== sent.length)
       return discard(new ArchiveWriteError('Temporary ZIP could not be verified.'));
-    const destination = await this.statZip(key).catch(discard);
+    const destination = await this.statZip(key, progress).catch(discard);
     if ((destination === null ? null : destination.etag) !== previous)
       return discard(new ArchiveWriteError('WebDAV file changed. Read it again.'));
 
@@ -342,23 +448,26 @@ export class WebDavClient {
         Overwrite: previous ? 'T' : 'F',
         'If-Match': staged.etag,
       };
-      const response = await this.send(url, { method: 'MOVE', headers }, [], { retry: false });
+      const response = await this.send(url, { method: 'MOVE', headers }, [], {
+        retry: false,
+        progress,
+      });
       if (response.status === 201 || response.status === 204) return;
       throw new WebDavError(response.status, 'MOVE');
     } catch (error) {
       // hacdias removes the destination before renaming. A timeout can
       // also leave a MOVE in flight. Both cases need the complete source.
       const [current, temp] = await Promise.all([
-        this.statZip(key).catch(() => undefined),
-        this.statZip(stage).catch(() => undefined),
+        this.statZip(key, progress).catch(() => undefined),
+        this.statZip(stage, progress).catch(() => undefined),
       ]);
       if (temp === null && current?.etag === staged.etag && current.size === staged.size) return;
       if (
-        current &&
-        current.etag === previous &&
         temp?.etag === staged.etag &&
         error instanceof WebDavError &&
-        [403, 405, 412, 501].includes(error.status)
+        (previous === null
+          ? current === null && [403, 405, 501].includes(error.status)
+          : current?.etag === previous && [403, 405, 412, 501].includes(error.status))
       )
         return discard(error);
       const status = error instanceof WebDavError ? ` (${error.status})` : '';
@@ -369,18 +478,23 @@ export class WebDavClient {
     }
   }
 
-  async putProp(key: string, props: AttachmentProps): Promise<void> {
+  async putProp(key: string, props: AttachmentProps, progress?: Progress): Promise<void> {
     const body = renderProp(props);
     try {
-      await this.send(this.url(`${key}.prop`), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'text/xml; charset=utf-8' },
-        body,
-      });
+      await this.send(
+        this.url(`${key}.prop`),
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'text/xml; charset=utf-8' },
+          body,
+        },
+        [],
+        { progress },
+      );
     } catch (error) {
       if (error instanceof WebDavError && error.status < 500 && error.status !== 408) throw error;
       // A truncated XML file may already contain both values.
-      if ((await this.propText(key).catch(() => null)) !== body) throw error;
+      if ((await this.propText(key, progress).catch(() => null)) !== body) throw error;
     }
   }
 

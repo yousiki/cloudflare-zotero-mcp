@@ -131,16 +131,22 @@ Each subsequent read has a 30-second idle timeout. For `base64Data` the entire M
 must fit in 4 MiB, so the decoded file must be smaller than 3 MiB.
 
 **Replacing and renaming.** The Worker checks the item version, the original ZIP's
-strong ETag and the file checksum before opening a replacement URL. It streams the file
-again to rename it. These operations support one file up to 95 MiB inside a ZIP up to
+strong ETag and the file checksum before opening a replacement URL. Replacements keep
+the existing name unless you supply `filename`. Renaming streams the file again.
+These operations support one file up to 95 MiB inside a ZIP up to
 96 MiB, including Desktop cache entries. The archive must use a standard ZIP directory
 in the last 128 KiB and a stored or DEFLATE-compressed file. Use Zotero Desktop for
-larger or unsupported archives. The separate PDF reader's ZIP limit remains 64 MiB.
+larger or unsupported archives. When reading attachments, the ZIP and the combined
+size of its extracted files must each fit within 64 MiB.
 
 The rename preview requests the ZIP directory. It reports `too large` for files or archives
 above the limits and `size unverified` if the size cannot be checked cheaply. A server that
-ignores ranges can require another full read when applying a change. Each Worker isolate
-handles up to two attachment transfers at a time. Retry a busy operation after one finishes.
+ignores ranges can require another full read when applying a change.
+
+Each Worker isolate handles one upload, replacement or rename at a time. Retry after
+the active transfer finishes. If interrupted, the next request can reclaim the slot
+after five minutes without progress. WebDAV waits up to 60 seconds for response
+headers or the next block of data. Upload progress restarts the response timer.
 
 **WebDAV requirements.** Give the account permission to read, create, update, move and
 delete files in the Zotero directory. Keep enough space for both ZIPs. The server and proxy

@@ -42,17 +42,25 @@ export interface AttachmentWriteResult {
   bytes: number;
 }
 
-// Requests in one isolate share its memory budget. Keep only a counter here.
-// Queued work or streams would belong to a different request's I/O context.
-let activeTransfers = 0;
-async function transfer(task: () => Promise<AttachmentWriteResult>) {
-  if (activeTransfers >= 2)
-    throw new AttachmentError('Attachment transfers are busy. Try again after one finishes.');
-  activeTransfers++;
+// A disconnected request can disappear without running finally. Keep only its
+// last progress time, never its streams. Allow several 60 s DAV waits per step.
+const LEASE_IDLE_MS = 5 * 60_000;
+let active: { touched: number } | undefined;
+type Progress = () => void;
+async function transfer(task: (progress: Progress) => Promise<AttachmentWriteResult>) {
+  const now = Date.now();
+  if (active && now - active.touched < LEASE_IDLE_MS)
+    throw new AttachmentError('Attachment transfer is busy. Try again later.');
+  const lease = { touched: now };
+  active = lease;
+  const progress = () => {
+    if (active !== lease) throw new AttachmentError('Attachment transfer expired. Try again.');
+    lease.touched = Date.now();
+  };
   try {
-    return await task();
+    return await task(progress);
   } finally {
-    activeTransfers--;
+    if (active === lease) active = undefined;
   }
 }
 
@@ -85,23 +93,27 @@ export class AttachmentWriter {
   }
 
   async create(input: CreateAttachmentInput): Promise<AttachmentWriteResult> {
-    return transfer(() => this.createItem(input));
+    return transfer((progress) => this.createItem(input, progress));
   }
 
   async createFromStream(input: CreateAttachmentFromStreamInput): Promise<AttachmentWriteResult> {
     try {
-      return await transfer(() => this.createItem(input));
+      return await transfer((progress) => this.createItem(input, progress));
     } finally {
       await input.body.cancel().catch(() => undefined);
     }
   }
 
-  private async createItem(input: CreateAttachmentInput | CreateAttachmentFromStreamInput) {
+  private async createItem(
+    input: CreateAttachmentInput | CreateAttachmentFromStreamInput,
+    progress: Progress,
+  ) {
     this.requireWebdav();
     const filename = getValidFileName(input.filename);
     const contentType = input.contentType ?? guessContentType(filename);
 
     const template = await this.zotero.getTemplate('attachment', 'imported_file');
+    progress();
     const payload: Record<string, unknown> = {
       ...template,
       itemType: 'attachment',
@@ -133,12 +145,14 @@ export class AttachmentWriter {
       'data' in input
         ? bufferedFile(input.data)
         : { stream: input.body, byteLength: input.byteLength },
+      progress,
     );
   }
 
-  private async preflight(attachment: ZoteroItem, confirmRepair = false) {
+  private async preflight(attachment: ZoteroItem, progress: Progress, confirmRepair = false) {
     assertStoredFile(attachment);
-    const file = await this.requireWebdav().inspectZip(attachment.key);
+    progress();
+    const file = await this.requireWebdav().inspectZip(attachment.key, false, progress);
     if (!file && !confirmRepair)
       throw new AttachmentError(
         'WebDAV file missing. Check the attachment before using confirmRepair to upload a known good copy.',
@@ -149,7 +163,7 @@ export class AttachmentWriter {
       const checked = hashAndCount(await file.open(), file.bytes);
       try {
         while (!(await checked.read()).done) {
-          // Drain without retaining the plaintext.
+          progress();
         }
       } catch {
         await checked.cancel();
@@ -163,6 +177,7 @@ export class AttachmentWriter {
         );
     }
     await verifyAttachmentVersion(this.zotero, attachment);
+    progress();
     return file;
   }
 
@@ -176,13 +191,13 @@ export class AttachmentWriter {
     filename?: string,
     confirmRepair = false,
   ) {
-    return transfer(async () => {
+    return transfer(async (progress) => {
       this.requireWebdav();
       const attachment = await this.zotero.getItem(key);
       if (attachment.key !== key) throw new AttachmentError('Unexpected attachment key.');
-      const previous = await this.preflight(attachment, confirmRepair);
+      const previous = await this.preflight(attachment, progress, confirmRepair);
       const target = getValidFileName(filename ?? attachment.data.filename ?? `${key}.pdf`);
-      return this.writeFile(key, target, await open(), {
+      return this.writeFile(key, target, await open(), progress, {
         attachment,
         previous: previous?.etag ?? null,
       });
@@ -213,14 +228,15 @@ export class AttachmentWriter {
       };
     }
 
-    return transfer(async () => {
-      const previous = await this.preflight(attachment);
+    return transfer(async (progress) => {
+      const previous = await this.preflight(attachment, progress);
       if (!previous) throw new AttachmentError('Cannot rename a missing file.');
       // Reopen the verified revision for repacking instead of retaining the file.
       return this.writeFile(
         attachmentKey,
         filename,
         { stream: await previous.open(), byteLength: previous.bytes },
+        progress,
         {
           attachment,
           previous: previous.etag,
@@ -266,6 +282,7 @@ export class AttachmentWriter {
     attachmentKey: string,
     filename: string,
     source: OpenRemoteFile,
+    progress: Progress,
     rewrite?: {
       attachment: ZoteroItem;
       previous: string | null;
@@ -278,15 +295,18 @@ export class AttachmentWriter {
     const counted = hashAndCount(source.stream, source.byteLength);
     const zip = zipStoredStream(filename, counted);
     try {
+      progress();
       const upload = async (key: string) => {
         const etag = await webdav.putZip(
           key,
           zip,
           source.byteLength === undefined ? undefined : storedZipSize(filename, source.byteLength),
+          progress,
         );
         const { hash: md5, bytes } = counted;
         if (!md5 || !bytes) throw new ArchiveWriteError('ZIP source was empty or incomplete.');
         if (rewrite) {
+          progress();
           if (rewrite.rename && md5 !== rewrite.attachment.data.md5?.toLowerCase())
             throw new ArchiveWriteError('ZIP contents changed.');
           try {
@@ -297,15 +317,18 @@ export class AttachmentWriter {
         }
         return { etag, length: storedZipSize(filename, bytes) };
       };
-      if (rewrite) await webdav.publishZip(attachmentKey, rewrite.previous, upload);
+      if (rewrite) await webdav.publishZip(attachmentKey, rewrite.previous, upload, progress);
       else await upload(attachmentKey);
       const { hash: md5, bytes } = counted;
       stage = 'prop';
+      progress();
       const mtime = Date.now();
-      await webdav.putProp(attachmentKey, { mtime, hash: md5 });
+      await webdav.putProp(attachmentKey, { mtime, hash: md5 }, progress);
       stage = 'record';
+      progress();
       const version =
         rewrite?.attachment.version ?? (await this.zotero.getItem(attachmentKey)).version;
+      progress();
       await this.zotero.patchItem(
         attachmentKey,
         { filename, md5, mtime, ...(rewrite?.updateTitle ? { title: filename } : {}) },

@@ -220,7 +220,12 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
           .describe(
             'Base64 file contents. Keep the entire MCP request under 4 MiB (less than 3 MiB decoded).',
           ),
-        filename: z.string().optional().describe('Defaults to the URL basename.'),
+        filename: z
+          .string()
+          .optional()
+          .describe(
+            'Keeps the current filename on replacement. New uploads default to the URL basename.',
+          ),
         contentType: z.string().optional(),
         title: z.string().optional(),
         tags: z.array(tagSchema).optional(),
@@ -258,7 +263,7 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
           result = await context.writer.replaceFromStream(
             key,
             () => openRemoteFile(url),
-            filename,
+            input.filename,
             input.confirmRepair,
           );
         } else {
@@ -272,7 +277,7 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
       } else {
         const data = decodeUpload(input.base64Data as string);
         result = key
-          ? await context.writer.replace(key, data, filename, input.confirmRepair)
+          ? await context.writer.replace(key, data, input.filename, input.confirmRepair)
           : await context.writer.create({ ...metadata, data });
       }
 

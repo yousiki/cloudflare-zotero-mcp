@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { unzipSync, zipSync } from 'fflate';
 import { AttachmentError, AttachmentReader } from '../src/core/attachment/read.js';
 import { AttachmentWriter } from '../src/core/attachment/write.js';
@@ -29,6 +29,22 @@ function attachmentItem(overrides: Record<string, unknown> = {}): ZoteroItem {
     },
   };
 }
+
+test('enforces the configured download limit on expanded attachments too', async () => {
+  const zip = zipSync({ 'paper.pdf': new Uint8Array(4096) });
+  expect(zip.length).toBeLessThan(512);
+  const reader = new AttachmentReader(
+    new ZoteroClient({ apiKey: 'k', libraryId: 1 }),
+    new WebDavClient({
+      url: 'https://dav.example.com',
+      username: 'u',
+      password: 'p',
+      maxDownloadBytes: 512,
+      fetch: async () => new Response(zip as BodyInit),
+    }),
+  );
+  await expect(reader.download(attachmentItem())).rejects.toThrow(/Expanded.*512/);
+});
 
 describe('AttachmentWriter.create', () => {
   test('creates the item, uploads the pair, then records md5 and mtime', async () => {
@@ -385,6 +401,7 @@ describe('publishing an attachment archive', () => {
             return new Response(null, { status: mode === 'sidecar' ? 403 : 201 });
           if (method === 'PUT') {
             if (mode === 'collision') return new Response(null, { status: 412 });
+            if (mode === 'late-upload') return new Response(null, { status: 502 });
             const body = request.binaryBody as Uint8Array;
             files.set(path, mode.startsWith('short') ? body.slice(0, 10) : body);
             if (mode === 'changed') files.set(finalPath, other);
@@ -398,12 +415,15 @@ describe('publishing an attachment archive', () => {
             });
           }
           if (method === 'DELETE') {
+            if (mode === 'late-upload') return new Response(null, { status: 404 });
             if (mode === 'short-cleanup') return new Response(null, { status: 403 });
             files.delete(path);
             return new Response(null, { status: 204 });
           }
           if (method === 'MOVE') {
             if (mode === 'unsupported') return new Response(null, { status: 405 });
+            if (mode === 'timeout-pending')
+              return Bun.sleep(100).then(() => new Response(null, { status: 204 }));
             if (mode.startsWith('missing')) {
               files.delete(finalPath);
               return new Response(null, { status: 403 });
@@ -415,6 +435,8 @@ describe('publishing an attachment archive', () => {
             }
             files.set(finalPath, files.get(path) as Uint8Array);
             files.delete(path);
+            if (mode === 'timeout-complete')
+              return Bun.sleep(100).then(() => new Response(null, { status: 204 }));
             if (mode === 'lost') throw new Error('lost');
             return new Response(null, { status: mode === 'late412' ? 412 : 204 });
           }
@@ -444,6 +466,7 @@ describe('publishing an attachment archive', () => {
         password: 'p',
         fetch: dav.fetch,
         maxRetries: 1,
+        timeoutMs: mode.startsWith('timeout') ? 20 : undefined,
       }),
     );
     const calls = (method: string) => dav.requests.filter((r) => r.method === method);
@@ -456,7 +479,7 @@ describe('publishing an attachment archive', () => {
     };
   }
 
-  for (const mode of ['normal', 'lost', 'late412']) {
+  for (const mode of ['normal', 'lost', 'late412', 'timeout-complete']) {
     test(`publishes once and checks both paths on ${mode} MOVE`, async () => {
       const f = fixture(mode);
       await f.writer.replace(item.key, new Uint8Array([2, 3]));
@@ -503,7 +526,14 @@ describe('publishing an attachment archive', () => {
       expect(f.patches()).toHaveLength(0);
     });
   }
-  for (const mode of ['missing', 'missing-unreadable', 'pending', 'other', 'short-cleanup']) {
+  for (const mode of [
+    'missing',
+    'missing-unreadable',
+    'pending',
+    'timeout-pending',
+    'other',
+    'short-cleanup',
+  ]) {
     test(`names the preserved temporary archive on ${mode}`, async () => {
       const f = fixture(mode);
       const result = await f.writer.rename(item, 'new.pdf').catch((e: Error) => e.message);
@@ -522,17 +552,38 @@ describe('publishing an attachment archive', () => {
       expect(f.patches()).toHaveLength(0);
     });
   }
+  test('reports a possible late upload even when cleanup sees no file', async () => {
+    const f = fixture('late-upload');
+    await expect(f.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(/mcp-ATTA0001-.+\.zip/);
+    expect(f.calls('DELETE')).toHaveLength(1);
+    expect(f.calls('MOVE')).toHaveLength(0);
+  });
+  test('cleans up a refused MOVE when the repaired file was missing from the start', async () => {
+    const f = fixture('unsupported');
+    f.files.clear();
+    await expect(f.writer.replace(item.key, PDF_BYTES, undefined, true)).rejects.toThrow(/405/);
+    expect(f.calls('DELETE')).toHaveLength(1);
+    expect(f.files.size).toBe(0);
+  });
+  test('preserves the temporary repair when MOVE is still pending', async () => {
+    const f = fixture('timeout-pending');
+    f.files.clear();
+    await expect(f.writer.replace(item.key, PDF_BYTES, undefined, true)).rejects.toThrow(
+      /MOVE unconfirmed.*Destination missing.*mcp-ATTA0001-.+\.zip/,
+    );
+    expect(f.calls('HEAD')).toHaveLength(4);
+    expect(f.calls('DELETE')).toHaveLength(0);
+    expect(f.files.size).toBe(1);
+  });
   test('bounds transfers across writers and releases capacity on success and failure', async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const busy = [fixture(), fixture('short405')].map((f) =>
-      f.writer.replaceFromStream(item.key, async () => {
-        await pending;
-        return { stream: new Blob([PDF_BYTES]).stream() };
-      }),
-    );
+    const busy = fixture().writer.replaceFromStream(item.key, async () => {
+      await pending;
+      return { stream: new Blob([PDF_BYTES]).stream() };
+    });
     const next = fixture();
     try {
       await expect(next.writer.rename(item, 'new.pdf')).rejects.toThrow(/busy.*try again/i);
@@ -552,13 +603,68 @@ describe('publishing an attachment archive', () => {
       expect(next.requests).toHaveLength(0);
     } finally {
       release();
-      const results = await Promise.allSettled(busy);
-      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected']);
+      await busy;
     }
-    await Promise.all([
-      next.writer.rename(item, 'new.pdf'),
-      fixture().writer.replace(item.key, PDF_BYTES),
-    ]);
+    await expect(fixture('short405').writer.replace(item.key, PDF_BYTES)).rejects.toThrow(/405/);
+    await next.writer.rename(item, 'new.pdf');
+  });
+  test('a reclaimed transfer cannot publish or release a newer lease', async () => {
+    const clock = spyOn(Date, 'now');
+    const older = fixture();
+    const newer = fixture();
+    const hold = (f: ReturnType<typeof fixture>) => {
+      const ready = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const result = f.writer.replaceFromStream(item.key, async () => {
+        ready.resolve();
+        await gate.promise;
+        return { stream: new Blob([PDF_BYTES]).stream() };
+      });
+      return { ready: ready.promise, release: gate.resolve, result };
+    };
+    const first = hold(older);
+    await first.ready;
+    clock.mockReturnValue(Date.now() + 60 * 60_000);
+    const second = hold(newer);
+    try {
+      await Promise.race([second.ready, second.result]);
+      first.release();
+      await expect(first.result).rejects.toThrow();
+      expect(older.calls('MOVE')).toHaveLength(0);
+      await expect(fixture().writer.rename(item, 'test.pdf')).rejects.toThrow(/busy/);
+    } finally {
+      first.release();
+      second.release();
+      await Promise.allSettled([first.result, second.result]);
+      clock.mockRestore();
+    }
+    expect(newer.calls('MOVE')).toHaveLength(1);
+  });
+  test('data progress renews the lease through a long upload', async () => {
+    let now = Date.now();
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    const other = fixture();
+    const file = fixture();
+    let n = 0;
+    try {
+      await file.writer.replaceFromStream(item.key, async () => ({
+        stream: new ReadableStream(
+          {
+            async pull(c) {
+              now += 30_000;
+              if (++n === 14) {
+                await expect(other.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(/busy/);
+                c.close();
+              } else c.enqueue(PDF_BYTES);
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      }));
+    } finally {
+      clock.mockRestore();
+    }
+    expect(other.requests).toHaveLength(0);
   });
   test('preserves changed staging content without moving it', async () => {
     const f = fixture('other-stage');

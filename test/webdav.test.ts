@@ -65,6 +65,102 @@ describe('attachment zips', () => {
 });
 
 describe('WebDavClient', () => {
+  test('bounds the response header wait and aborts a stalled request', async () => {
+    let signal: AbortSignal | null | undefined;
+    const dav = new WebDavClient({
+      url: 'https://dav.example.com',
+      ...creds,
+      timeoutMs: 20,
+      fetch: async (_, init) => {
+        signal = init?.signal;
+        await Bun.sleep(100);
+        return new Response(null);
+      },
+    });
+    await expect(dav.exists('ATTA0001')).rejects.toThrow(/timed out/i);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  test('cancels stalled archive and property reads', async () => {
+    let cancelled = 0;
+    const dav = new WebDavClient({
+      url: 'https://dav.example.com',
+      ...creds,
+      timeoutMs: 20,
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new Uint8Array([1]));
+            },
+            cancel() {
+              cancelled++;
+            },
+          }),
+          { headers: { ETag: '"1"' } },
+        ),
+    });
+    await expect(dav.getZip('ATTA0001')).rejects.toThrow(/timed out/i);
+    await expect(dav.getProp('ATTA0001')).rejects.toThrow(/timed out/i);
+    await expect(dav.inspectZip('ATTA0001')).rejects.toThrow(/timed out/i);
+    expect(cancelled).toBe(3);
+  }, 1000);
+
+  test('progress extends both upload and download timeouts', async () => {
+    function slowStream() {
+      let sent = 0;
+      return new ReadableStream<Uint8Array>({
+        async pull(c) {
+          await Bun.sleep(12);
+          if (++sent > 6) c.close();
+          else c.enqueue(new Uint8Array([sent]));
+        },
+      });
+    }
+    const dav = new WebDavClient({
+      url: 'https://dav.example.com',
+      ...creds,
+      timeoutMs: 45,
+      fetch: async (_, init) => {
+        if (init?.method === 'GET') return new Response(slowStream());
+        await new Response(init?.body).arrayBuffer();
+        return new Response(null, { headers: { ETag: '"new"' } });
+      },
+    });
+    expect(await dav.putZip('ATTA0001', slowStream())).toBe('"new"');
+    expect(await dav.getZip('ATTA0001')).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6]));
+  });
+
+  test('ends a pending body read when an upload stalls', async () => {
+    let cancelled = false;
+    let interrupted: Promise<boolean> | undefined;
+    const dav = new WebDavClient({
+      url: 'https://dav.example.com',
+      ...creds,
+      timeoutMs: 20,
+      fetch: async (_, init) => {
+        if (init?.body instanceof ReadableStream)
+          interrupted = init.body
+            .getReader()
+            .read()
+            .then(
+              () => false,
+              () => true,
+            );
+        await Bun.sleep(100);
+        return new Response(null);
+      },
+    });
+    const source = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await expect(dav.putZip('ATTA0001', source)).rejects.toThrow(/timed out/i);
+    expect(cancelled).toBe(true);
+    expect(await Promise.race([interrupted, Bun.sleep(150)])).toBe(true);
+  });
+
   test('appends /zotero to the configured root exactly once', () => {
     const a = new WebDavClient({ url: 'https://dav.example.com/dav/', ...creds });
     const b = new WebDavClient({ url: 'https://dav.example.com/dav/zotero', ...creds });

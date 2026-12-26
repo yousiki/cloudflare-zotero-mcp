@@ -633,6 +633,27 @@ test('service failures do not expose private diagnostics', async () => {
 describe('replacing an attachment', () => {
   const replaceAttachmentKey = itemKey;
   const sourceUrl = 'https://cdn.example.org/source.pdf';
+  test('keeps the existing name unless the caller supplies one', async () => {
+    const f = fixture(full, digest, (path) =>
+      path === '/source.pdf' ? new Response(pdf) : undefined,
+    );
+    try {
+      await f.connect();
+      for (const source of [
+        { sourceUrl },
+        { base64Data: 'QQ==' },
+        { sourceUrl, filename: 'new.pdf' },
+      ]) {
+        const result = await f.client.callTool({
+          name: 'zotero_put_attachment',
+          arguments: { replaceAttachmentKey, ...source },
+        });
+        expect(result.structuredContent).toMatchObject({ filename: source.filename ?? 'file.pdf' });
+      }
+    } finally {
+      await f.close();
+    }
+  });
   test('finishes preflight before opening the source', async () => {
     const calls: string[] = [];
     const f = fixture(full, 'different', (path) => {
