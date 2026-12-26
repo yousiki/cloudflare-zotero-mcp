@@ -1,6 +1,5 @@
-import type { FetchLike } from '../http.js';
+import { blockReader, type FetchLike, toHex } from '../http.js';
 import { Md5Hasher } from '../md5.js';
-import { storedZipSize } from '../webdav/zip.js';
 
 /** Under the 100 MB Worker request-body cap once zip headers are added. */
 export const MAX_REMOTE_FILE_BYTES = 95 * 1024 * 1024;
@@ -127,31 +126,44 @@ export async function openRemoteFile(
 }
 
 /** Keep a cancellation handle independent of the request body's lock. */
-export function hashAndCount(source: ReadableStream<Uint8Array>) {
-  const reader = source.getReader();
-  const hasher = new Md5Hasher();
+export function hashAndCount(source: ReadableStream<Uint8Array>, declared?: number) {
+  const reader = blockReader(source);
+  // Workers exposes a streaming WebCrypto digest. Keep the portable
+  // implementation for runtimes with only one-shot digests.
+  const digest = crypto.DigestStream ? new crypto.DigestStream('MD5') : undefined;
+  const writer = digest?.getWriter();
+  const fallback = writer ? undefined : new Md5Hasher();
+  let hash = '';
   let seen = 0;
-  let complete = false;
   const cancel = () => reader.cancel().catch(() => undefined);
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const { done, value } = await reader.read();
-      if (done) {
-        complete = true;
-        controller.close();
-        return;
-      }
-      seen += value.byteLength;
-      hasher.update(value);
-      controller.enqueue(value);
-    },
+  return {
     cancel,
-  });
-  return { stream, hasher, bytes: () => seen, complete: () => complete, cancel };
-}
-
-export function zipLengthFor(filename: string, dataLength: number | undefined): number | undefined {
-  return dataLength === undefined ? undefined : storedZipSize(filename, dataLength);
+    get bytes() {
+      return seen;
+    },
+    get hash() {
+      return hash;
+    },
+    async read() {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        if (declared !== undefined && seen !== declared)
+          throw new RemoteFileError('Incomplete file.');
+        await writer?.close();
+        hash = digest ? toHex(new Uint8Array(await digest.digest)) : (fallback?.digest() ?? '');
+        return chunk;
+      }
+      const { value } = chunk;
+      seen += value.byteLength;
+      if (seen > Math.min(declared ?? MAX_REMOTE_FILE_BYTES, MAX_REMOTE_FILE_BYTES)) {
+        await cancel();
+        throw new RemoteFileError('File exceeds the declared size or byte limit.');
+      }
+      if (writer) await writer.write(value);
+      else fallback?.update(value);
+      return chunk;
+    },
+  };
 }
 
 async function peekPdf(body: ReadableStream<Uint8Array>): Promise<ReadableStream<Uint8Array>> {

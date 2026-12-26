@@ -2,12 +2,12 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { assertWritable, type ZoteroMcpContext } from '../context.js';
 import { AttachmentError, guessContentType } from '../core/attachment/read.js';
-import { openRemoteFile } from '../core/attachment/remote.js';
+import { MAX_REMOTE_FILE_BYTES, openRemoteFile } from '../core/attachment/remote.js';
 import { DEFAULT_RENAME_TEMPLATE } from '../core/attachment/rename.js';
-import { type AttachmentWriteResult, MAX_REWRITE_BYTES } from '../core/attachment/write.js';
+import type { AttachmentWriteResult } from '../core/attachment/write.js';
 import { base64Decode } from '../core/http.js';
-import { WebDavError } from '../core/webdav/client.js';
-import { AttachmentZipError } from '../core/webdav/zip.js';
+import { ArchiveWriteError, WebDavError } from '../core/webdav/client.js';
+import { AttachmentZipError, MAX_REWRITE_ZIP_BYTES } from '../core/webdav/zip.js';
 import type { ZoteroItem } from '../core/zotero/types.js';
 import { objectKey, tagSchema, textResult } from './common.js';
 
@@ -212,7 +212,7 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
           .url()
           .optional()
           .describe(
-            'Public URL fetched over HTTPS. Up to 95 MiB for new files or 8 MiB for replacements. The link is not saved.',
+            'Public URL fetched over HTTPS. Up to 95 MiB for new files and replacements. Replacing a file requires WebDAV MOVE. The link is not saved.',
           ),
         base64Data: z
           .string()
@@ -257,9 +257,8 @@ function registerPut(server: McpServer, context: ZoteroMcpContext): void {
         if (key) {
           result = await context.writer.replaceFromStream(
             key,
-            () => openRemoteFile(url, { maxBytes: MAX_REWRITE_BYTES }),
+            () => openRemoteFile(url),
             filename,
-            undefined,
             input.confirmRepair,
           );
         } else {
@@ -358,12 +357,14 @@ function registerDelete(server: McpServer, context: ZoteroMcpContext): void {
 /* -------------------------------------------------------------------------- */
 
 function registerRename(server: McpServer, context: ZoteroMcpContext): void {
+  const note = `Apply rejects ZIPs over ${MAX_REWRITE_ZIP_BYTES / 1024 ** 2} MiB or files over ${MAX_REMOTE_FILE_BYTES / 1024 ** 2} MiB. Preview checks the ZIP directory for file sizes when available.`;
   server.registerTool(
     'zotero_rename_attachments',
     {
       title: 'Rename attachments from item metadata',
       description:
-        "Rename stored attachments using Zotero's filename template. Runs as a dry run by default; set apply=true to write. Renaming rewrites one WebDAV archive per file. Limit 9 MiB per archive and 8 MiB for its file.",
+        "Rename stored attachments using Zotero's filename template. Runs as a dry run by default; set apply=true to write. Renaming requires WebDAV MOVE. " +
+        note,
       inputSchema: z.object({
         itemKeys: z.array(objectKey).max(50).optional().describe('Parent items to process.'),
         collectionKey: objectKey
@@ -378,6 +379,7 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
       }),
       outputSchema: z.object({
         applied: z.boolean(),
+        note: z.string().optional(),
         planned: z.array(
           z.object({
             attachmentKey: z.string(),
@@ -417,11 +419,18 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
           }
 
           if (!apply) {
+            let status = 'size unverified';
+            try {
+              const file = await context.webdav?.inspectZip(attachment.key, true);
+              if (file) status = file.bytes > MAX_REMOTE_FILE_BYTES ? 'too large' : 'planned';
+            } catch (error) {
+              if (error instanceof WebDavError && error.status === 413) status = 'too large';
+            }
             planned.push({
               attachmentKey: attachment.key,
               from: current,
               to: proposed,
-              status: 'planned',
+              status,
             });
             continue;
           }
@@ -442,6 +451,7 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
               status:
                 error instanceof AttachmentError ||
                 error instanceof AttachmentZipError ||
+                error instanceof ArchiveWriteError ||
                 error instanceof WebDavError
                   ? `failed: ${error.message}`
                   : 'failed: check the attachment and its current version before retrying',
@@ -456,9 +466,13 @@ function registerRename(server: McpServer, context: ZoteroMcpContext): void {
       );
       const header = apply
         ? `Renamed ${planned.filter((entry) => entry.status === 'renamed').length} attachment(s).`
-        : `Dry run over ${planned.length} attachment(s). Re-run with apply=true to write.`;
+        : `Dry run over ${planned.length} attachment(s). ${note} Re-run with apply=true to write.`;
 
-      return textResult([header, '', ...lines].join('\n'), { applied: apply, planned });
+      return textResult([header, '', ...lines].join('\n'), {
+        applied: apply,
+        planned,
+        ...(!apply ? { note } : {}),
+      });
     },
   );
 }

@@ -1,5 +1,6 @@
 import {
   basicAuthHeader,
+  blockReader,
   type FetchLike,
   Limiter,
   parseRetryAfter,
@@ -7,6 +8,12 @@ import {
   sleep,
 } from '../http.js';
 import { type AttachmentProps, parseProp, renderProp } from './prop.js';
+import {
+  attachmentEntry,
+  DIRECTORY_BYTES,
+  MAX_REWRITE_ZIP_BYTES,
+  streamAttachment,
+} from './zip.js';
 
 export interface Archive {
   bytes: Uint8Array;
@@ -15,11 +22,16 @@ export interface Archive {
 
 export class ArchiveWriteError extends Error {}
 
-// Allow for headers and Zotero's bookkeeping in addition to an 8 MiB file.
-export const MAX_REWRITE_ZIP_BYTES = 9 * 1024 * 1024;
+function strongETag(response: Response) {
+  const value = response.headers.get('ETag');
+  return value && /^"[!#-~\x80-\xff]*"$/.test(value) ? value : undefined;
+}
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+function contentLength(response: Response) {
+  const size = Number(response.headers.get('Content-Length') ?? Number.NaN);
+  return !response.headers.has('Content-Encoding') && Number.isSafeInteger(size) && size >= 0
+    ? size
+    : undefined;
 }
 
 export class WebDavError extends Error {
@@ -104,7 +116,9 @@ export class WebDavClient {
           throw new Error('WebDAV request failed. Check connectivity and try again.');
         }),
       );
-      if (!response.ok) await response.body?.cancel().catch(() => undefined);
+      // Only successful GETs have a body the caller will consume.
+      if (!response.ok || init.method !== 'GET')
+        await response.body?.cancel().catch(() => undefined);
 
       const retryable =
         retry &&
@@ -144,20 +158,94 @@ export class WebDavClient {
     return (await this.getArchive(key))?.bytes ?? null;
   }
 
-  async getArchive(key: string, maxBytes = this.maxDownloadBytes): Promise<Archive | null> {
-    const response = await this.send(this.url(`${key}.zip`), { method: 'GET' }, [404]);
+  /** Ask for just the central directory. If ranges are ignored, retain a
+   * bounded suffix and fetch the same revision again for the payload. */
+  async inspectZip(key: string, preview = false) {
+    const response = await this.send(
+      this.url(`${key}.zip`),
+      {
+        method: 'GET',
+        headers: { Range: `bytes=-${DIRECTORY_BYTES}`, 'Cache-Control': 'no-cache' },
+      },
+      [404],
+    );
+    if (response.status === 404) return null;
+    const etag = strongETag(response);
+    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
+    const total = range ? Number(range[3]) : contentLength(response);
+    const reader = response.body && blockReader(response.body);
+    const tooLarge = () => new WebDavError(413, 'GET', 'Archive exceeds the ZIP size limit.');
+    try {
+      if ((total ?? 0) > MAX_REWRITE_ZIP_BYTES) throw tooLarge();
+      // Never scan a whole remote archive for a dry run.
+      if (preview && !range && (total ?? Infinity) > DIRECTORY_BYTES) return null;
+      if (!etag) throw new ArchiveWriteError('A strong WebDAV ETag is required.');
+      if (
+        !reader ||
+        (range
+          ? response.status !== 206 ||
+            Number(range[2]) + 1 !== total ||
+            Number(range[1]) !== Math.max(0, Number(total) - DIRECTORY_BYTES)
+          : response.status !== 200 || response.headers.has('Content-Range'))
+      )
+        throw new WebDavError(response.status, 'GET', 'Expected a complete ZIP directory.');
+      const tail = new Uint8Array(DIRECTORY_BYTES);
+      let length = range ? Number(range[1]) : 0;
+
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        length += value.length;
+        if (length > MAX_REWRITE_ZIP_BYTES) throw tooLarge();
+        if (total !== undefined && length > total)
+          throw new WebDavError(502, 'GET', 'ZIP response exceeded its declared length.');
+        const n = Math.min(tail.length, value.length);
+        tail.copyWithin(0, n);
+        tail.set(value.subarray(value.length - n), tail.length - n);
+      }
+      if (total !== undefined && total !== length)
+        throw new WebDavError(502, 'GET', 'Incomplete ZIP directory.');
+      const bytes = tail.subarray(Math.max(0, tail.length - length));
+      const entry = attachmentEntry(bytes, length);
+      const open = async () => {
+        if (length <= tail.length) return streamAttachment(new Blob([bytes]).stream(), entry);
+        const archive = await this.openArchive(key);
+        if (
+          !archive?.body ||
+          archive.etag !== etag ||
+          (archive.declared !== undefined && archive.declared !== length)
+        ) {
+          await archive?.body?.cancel().catch(() => undefined);
+          throw new ArchiveWriteError('WebDAV file changed. Read it again.');
+        }
+        return streamAttachment(archive.body, entry);
+      };
+      return { etag, bytes: entry.size, open };
+    } finally {
+      await reader?.cancel().catch(() => undefined);
+    }
+  }
+
+  private async openArchive(key: string) {
+    const response = await this.send(
+      this.url(`${key}.zip`),
+      { method: 'GET', headers: { 'Cache-Control': 'no-cache' } },
+      [404],
+    );
     if (response.status === 404) return null;
     if (response.status !== 200 || response.headers.has('Content-Range')) {
       await response.body?.cancel().catch(() => undefined);
       throw new WebDavError(response.status, 'GET', 'Expected the entire archive.');
     }
 
-    const limit = Math.min(maxBytes, this.maxDownloadBytes);
-    const size = Number(response.headers.get('Content-Length') ?? Number.NaN);
-    const declared =
-      !response.headers.has('Content-Encoding') && Number.isSafeInteger(size) && size >= 0
-        ? size
-        : undefined;
+    return { body: response.body, etag: strongETag(response), declared: contentLength(response) };
+  }
+
+  async getArchive(key: string): Promise<Archive | null> {
+    const response = await this.openArchive(key);
+    if (!response) return null;
+    const limit = this.maxDownloadBytes;
+    const { declared } = response;
     const bytes = response.body
       ? await readBounded(
           response.body,
@@ -168,8 +256,7 @@ export class WebDavClient {
       : new Uint8Array();
     if (declared !== undefined && declared !== bytes.length)
       throw new WebDavError(502, 'GET', 'Incomplete archive download.');
-    const tag = response.headers.get('ETag');
-    return { bytes, etag: tag && /^"[^"]*"$/.test(tag) ? tag : undefined };
+    return { bytes, etag: response.etag };
   }
 
   private async propText(key: string): Promise<string | null> {
@@ -184,97 +271,8 @@ export class WebDavClient {
     return xml ? parseProp(xml) : null;
   }
 
-  /** A PUT may have taken effect even if the response was lost. Never replay
-   * it at the transport layer. Only retry once against the same revision. */
-  async putZip(key: string, zipped: Uint8Array, previous: Archive | null = null): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await this.writeZip(key, zipped, previous);
-        return;
-      } catch (error) {
-        if (error instanceof WebDavError && error.status < 500 && error.status !== 408) throw error;
-      }
-      const current = await this.observeZip(key);
-      if (current && sameBytes(current.bytes, zipped)) return;
-      const unchanged =
-        previous === null
-          ? current === null
-          : current &&
-            previous.etag &&
-            previous.etag === current.etag &&
-            sameBytes(current.bytes, previous.bytes);
-      if (unchanged) {
-        if (attempt === 0 && this.maxRetries > 0) continue;
-        throw new ArchiveWriteError(
-          'ZIP upload failed. The previous state was unchanged on recheck.',
-        );
-      }
-
-      // Only repair a missing destination or a short prefix of our own PUT.
-      // Require the observed strong ETag when overwriting. A different file
-      // may belong to another writer, even if our PUT also failed.
-      if (
-        previous &&
-        (current === null ||
-          (current.etag &&
-            current.bytes.length < zipped.length &&
-            sameBytes(current.bytes, zipped.subarray(0, current.bytes.length))))
-      ) {
-        try {
-          await this.writeZip(key, previous.bytes, current);
-        } catch {
-          const latest = await this.observeZip(key);
-          if (!latest || !sameBytes(latest.bytes, previous.bytes))
-            throw new ArchiveWriteError(
-              'ZIP may be incomplete. Could not confirm recovery. Check WebDAV before continuing.',
-            );
-        }
-        throw new ArchiveWriteError('ZIP upload failed. The previous ZIP was restored.');
-      }
-      throw new ArchiveWriteError(
-        'ZIP changed or may be incomplete. Check WebDAV before continuing.',
-      );
-    }
-  }
-
-  private async observeZip(key: string) {
-    try {
-      return await this.getArchive(key, MAX_REWRITE_ZIP_BYTES);
-    } catch (error) {
-      const hint = error instanceof WebDavError ? ` ${error.message}` : '';
-      throw new ArchiveWriteError(
-        `ZIP may be incomplete. Check WebDAV because the upload could not be verified.${hint}`,
-      );
-    }
-  }
-
-  private async writeZip(key: string, zipped: Uint8Array, previous: Archive | null) {
-    const headers: Record<string, string> = { 'Content-Type': 'application/zip' };
-    if (!previous) headers['If-None-Match'] = '*';
-    else if (previous.etag) headers['If-Match'] = previous.etag;
-    const response = await this.send(
-      this.url(`${key}.zip`),
-      {
-        method: 'PUT',
-        headers,
-        body: zipped as unknown as BodyInit,
-      },
-      [],
-      { retry: false },
-    );
-    await response.body?.cancel().catch(() => undefined);
-  }
-
-  /**
-   * PUT a zip as a stream. `contentLength` is set when known so WebDAV servers
-   * that reject chunked PUT still accept the body. Streamed bodies are not
-   * retried — the source cannot be replayed.
-   */
-  async putZipStream(
-    key: string,
-    body: ReadableStream<Uint8Array>,
-    contentLength?: number,
-  ): Promise<void> {
+  /** PUT is always create-only. A streamed source cannot be replayed. */
+  async putZip(key: string, body: Uint8Array | ReadableStream<Uint8Array>, contentLength?: number) {
     const headers: Record<string, string> = {
       'Content-Type': 'application/zip',
       'If-None-Match': '*',
@@ -282,31 +280,103 @@ export class WebDavClient {
     if (contentLength !== undefined) headers['Content-Length'] = String(contentLength);
     const response = await this.send(
       this.url(`${key}.zip`),
-      {
-        method: 'PUT',
-        headers,
-        body,
-      },
+      { method: 'PUT', headers, body: body as BodyInit },
       [],
       { retry: false },
     );
-    await response.body?.cancel().catch(() => undefined);
+    return strongETag(response);
+  }
+
+  private async statZip(key: string) {
+    const response = await this.send(
+      this.url(`${key}.zip`),
+      { method: 'HEAD', headers: { 'Cache-Control': 'no-cache' } },
+      [404],
+    );
+    if (response.status === 404) return null;
+    if (response.status !== 200 || response.headers.has('Content-Range'))
+      throw new WebDavError(response.status, 'HEAD');
+    return { etag: strongETag(response), size: contentLength(response) };
+  }
+
+  /** Only MOVE can touch the destination. A failed MOVE may have removed it
+   * already, so never put cleanup in a finally block around the move. */
+  async publishZip(
+    key: string,
+    previous: string | null,
+    upload: (stage: string) => Promise<{ length: number; etag?: string }>,
+  ) {
+    const stage = `mcp-${key}-${crypto.randomUUID()}`;
+    const url = this.url(`${stage}.zip`);
+    const discard = async (error: unknown): Promise<never> => {
+      const detail =
+        error instanceof WebDavError || error instanceof ArchiveWriteError
+          ? error.message
+          : 'Check the source and connection.';
+      let cleanup = '';
+      try {
+        const response = await this.send(url, { method: 'DELETE' }, [404], { retry: false });
+        if (![200, 204, 404].includes(response.status)) throw new Error();
+      } catch {
+        cleanup = ` Cleanup unconfirmed. Check ${stage}.zip.`;
+      }
+      throw new ArchiveWriteError(`ZIP not published. ${detail}${cleanup}`);
+    };
+    const sent = await upload(stage).catch((error) => {
+      // A create-only conflict means the existing name isn't ours.
+      if (error instanceof WebDavError && error.status === 412) throw error;
+      return discard(error);
+    });
+    const staged = await this.statZip(stage).catch(discard);
+    if (sent.etag && staged?.etag && sent.etag !== staged.etag)
+      throw new ArchiveWriteError(`ZIP not published. Temporary file changed. Check ${stage}.zip.`);
+    if (!staged?.etag || staged.size !== sent.length)
+      return discard(new ArchiveWriteError('Temporary ZIP could not be verified.'));
+    const destination = await this.statZip(key).catch(discard);
+    if ((destination === null ? null : destination.etag) !== previous)
+      return discard(new ArchiveWriteError('WebDAV file changed. Read it again.'));
+
+    try {
+      const headers = {
+        Destination: new URL(this.url(`${key}.zip`)).pathname,
+        Overwrite: previous ? 'T' : 'F',
+        'If-Match': staged.etag,
+      };
+      const response = await this.send(url, { method: 'MOVE', headers }, [], { retry: false });
+      if (response.status === 201 || response.status === 204) return;
+      throw new WebDavError(response.status, 'MOVE');
+    } catch (error) {
+      // hacdias removes the destination before renaming. A timeout can
+      // also leave a MOVE in flight. Both cases need the complete source.
+      const [current, temp] = await Promise.all([
+        this.statZip(key).catch(() => undefined),
+        this.statZip(stage).catch(() => undefined),
+      ]);
+      if (temp === null && current?.etag === staged.etag && current.size === staged.size) return;
+      if (
+        current &&
+        current.etag === previous &&
+        temp?.etag === staged.etag &&
+        error instanceof WebDavError &&
+        [403, 405, 412, 501].includes(error.status)
+      )
+        return discard(error);
+      const status = error instanceof WebDavError ? ` (${error.status})` : '';
+      const location = current === null ? 'Destination missing. ' : '';
+      throw new ArchiveWriteError(
+        `ZIP MOVE unconfirmed${status}. ${location}Check ${key}.zip and ${stage}.zip. Preserve any temporary copy.`,
+      );
+    }
   }
 
   async putProp(key: string, props: AttachmentProps): Promise<void> {
     const body = renderProp(props);
     try {
-      const response = await this.send(
-        this.url(`${key}.prop`),
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'text/xml; charset=utf-8' },
-          body,
-        },
-        [],
-        { retry: false },
-      );
-      await response.body?.cancel().catch(() => undefined);
+      await this.send(this.url(`${key}.prop`), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'text/xml; charset=utf-8' },
+        body,
+      });
     } catch (error) {
       if (error instanceof WebDavError && error.status < 500 && error.status !== 408) throw error;
       // A truncated XML file may already contain both values.

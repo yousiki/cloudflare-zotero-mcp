@@ -94,7 +94,7 @@ claude mcp add --transport http zotero https://zotero-mcp.example.com/mcp
 只读操作使用 `zotero_read_attachment`。旧客户端需移除 `writeBackIndex` 参数。
 要更新 Zotero 全文索引，请单独调用 `zotero_index_attachment`。此写操作要求整份 PDF，不接受页码范围。
 
-替换或重命名附件前，请查看[大小限制和恢复方法](docs/deployment.zh-CN.md#webdav-写入的工作方式)。
+替换和重命名附件需要 WebDAV 支持强 ETag 和 MOVE。请查看[大小限制和恢复方法](docs/deployment.zh-CN.md#webdav-写入的工作方式)。
 批量合并或永久删除中断时，请先核对返回的条目键和执行状态，再继续处理。
 
 资源：`zotero://item/{key}`、`zotero://attachment/{key}`（原始文件）、

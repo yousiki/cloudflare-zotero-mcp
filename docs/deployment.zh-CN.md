@@ -111,21 +111,35 @@ Zotero 的 `POST /items/<key>/file` 上传流程是 Zotero File Storage 订阅�
 2. 向 WebDAV 上传 `{key}.zip`（文件不压缩）和 `{key}.prop`（修改时间及校验值）。
 3. 更新条目的 `filename`、`md5` 和 `mtime`。
 
-新建附件时，URL 文件可流式上传至 95 MiB。下载只走 HTTPS，首个地址若为 HTTP 会先升级再请求。
+从 URL 新建或替换附件时，文件最大 95 MiB，采用流式传输。下载只走 HTTPS，首个地址若为 HTTP 会先升级再请求。
 重定向和等待响应头共用 30 秒，读取正文时每次等待新数据的上限为 30 秒。
 `base64Data` 连同 JSON 等整个 MCP 请求须在 4 MiB 内，解码后的文件需小于 3 MiB。
 
-**替换和重命名。** Worker 先核对条目和原 ZIP，再下载新文件。它保留原 ZIP 供恢复，
-等下载完成才开始覆盖。原 ZIP 最大 9 MiB，解压时跳过 Zotero Desktop 的缓存，正文只允许
-单个文件，最大 8 MiB。新文件最大 8 MiB。修复操作也遵守这些限制，较大文件请用 Zotero Desktop 处理。
+**替换和重命名。** Worker 先核对条目版本、原 ZIP 的强 ETag 和文件校验值，再打开新文件的 URL。
+重命名时，Worker 会再次流式读取原件并重新打包。两种操作均支持最大 95 MiB 的单个文件。
+原 ZIP 连同 Desktop 缓存最多 96 MiB，标准 ZIP 目录和结束记录需在末尾 128 KiB 内，
+正文需采用 STORE 或 DEFLATE。更大或不支持的归档请用 Zotero Desktop 处理。另行读取 PDF 时，
+ZIP 上限仍为 64 MiB。
 
-**中断和恢复。** ZIP、`.prop` 和 Zotero 记录分步写入。若中途停止，请按返回的附件键逐项核对。
-ZIP 写入结果不明时，Worker 会先回读，再判断能否重试或恢复原 ZIP。
-建议使用保留强 ETag 且支持条件写入的服务器。缺少强 ETag 时，常规替换和改名无法防止并发覆盖。
+改名预览会请求 ZIP 目录。归档或解压后的文件超限时标为 `too large`，无法通过小范围读取
+确认大小时标为 `size unverified`。服务端若忽略范围请求，执行操作时可能需额外完整读取一次。
+同一 Worker 实例最多同时处理两次附件传输。收到繁忙提示时，请等其中一次完成再试。
+
+**WebDAV 要求。** 账户需要在 Zotero 目录内读取、新建、更新、移动和删除文件的权限，磁盘须能
+同时容纳新旧 ZIP。服务端和代理须保留强 ETag，HEAD 能返回存储大小，支持仅新建的条件 PUT
+和带 Overwrite 头的 MOVE。Worker 会先上传到同目录下的唯一临时名称，核对长度和版本，
+再复核条目及原 ZIP 的 ETag，最后用 MOVE 切换。无法 MOVE 时不会改用 PUT 覆盖原件。
+最终检查和 MOVE 之间仍有短暂的并发窗口，请避免同时编辑同一附件。
+
+**中断和恢复。** MOVE、上传 `.prop` 与更新 Zotero 记录分步完成。MOVE 结果不明时，
+Worker 会核对两个路径再决定是否继续。上传 `.prop` 遇到临时错误时会有限重试。若中途停止，
+请按返回的附件键和已完成步骤逐项核对。确认正式 ZIP、属性文件和条目一致前，保留提示中的
+`mcp-<key>-<uuid>.zip`。部分服务器先删除目标再改名，若正式文件缺失，请立即另存临时副本，
+以免 Desktop 日后清理孤立文件。Worker 被终止时也可能留下未及报告的临时文件。
 
 文件缺失、校验值缺失或不符时，先核对条目并备好正确的副本。明确确认后，在
 `zotero_put_attachment` 同时传入 `replaceAttachmentKey` 和 `confirmRepair: true` 才能补传。
-原 ZIP 缺失时只允许新建。校验值无法确认且原文件存在时，必须有强 ETag。
+原 ZIP 缺失时，MOVE 禁止覆盖。只要原件存在，就必须有强 ETag。
 无法读取的压缩包或含多个文件的网页快照需要手动恢复。
 
 WebDAV PUT 上的 Cloudflare HTTP 530 是 Origin DNS。Worker `fetch` 打到橙云 Tunnel 主机名

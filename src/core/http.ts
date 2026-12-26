@@ -112,6 +112,27 @@ export function toHex(bytes: Uint8Array): string {
   return out;
 }
 
+/** Read native WebDAV streams in bounded blocks. A promise and a ZIP
+ * callback per network fragment otherwise dominate large transfers. */
+export function blockReader(body: ReadableStream<Uint8Array>) {
+  if (
+    typeof ReadableStreamBYOBReader !== 'undefined' &&
+    'readAtLeast' in ReadableStreamBYOBReader.prototype
+  ) {
+    try {
+      const reader = body.getReader({ mode: 'byob' });
+      const block = 128 * 1024;
+      return {
+        read: () => reader.readAtLeast(block, new Uint8Array(block)),
+        cancel: () => reader.cancel(),
+      };
+    } catch {
+      // Streams built from JavaScript objects may only support a default reader.
+    }
+  }
+  return body.getReader();
+}
+
 /** Bound allocation even with absent or incorrect Content-Length. */
 export async function readBounded(
   body: ReadableStream<Uint8Array>,

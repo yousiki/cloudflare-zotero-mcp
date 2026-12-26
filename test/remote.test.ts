@@ -32,7 +32,7 @@ describe('Md5Hasher', () => {
 
 describe('stored zip stream', () => {
   test('round-trips without buffering a second copy of the file', async () => {
-    const stream = zipStoredStream('paper.pdf', new Blob([PDF]).stream());
+    const stream = zipStoredStream('paper.pdf', new Blob([PDF]).stream().getReader());
     const zipped = new Uint8Array(await new Response(stream).arrayBuffer());
     expect(zipped.byteLength).toBe(storedZipSize('paper.pdf', PDF.byteLength));
     const unzipped = unzipAttachment(zipped);

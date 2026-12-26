@@ -4,7 +4,7 @@ import { AttachmentError, AttachmentReader } from '../src/core/attachment/read.j
 import { AttachmentWriter } from '../src/core/attachment/write.js';
 import { md5Hex } from '../src/core/http.js';
 import { WebDavClient } from '../src/core/webdav/client.js';
-import { zipAttachment } from '../src/core/webdav/zip.js';
+import { zipAttachment, zipStoredStream } from '../src/core/webdav/zip.js';
 import { ZoteroClient } from '../src/core/zotero/client.js';
 import type { ZoteroItem } from '../src/core/zotero/types.js';
 import { jsonResponse, pathOf, route, stubFetch } from './helpers.js';
@@ -122,7 +122,21 @@ describe('AttachmentWriter.rename', () => {
           return new Response(null, { status: 201 });
         },
       },
-      { match: (r) => r.method === 'PUT', respond: () => new Response(null, { status: 201 }) },
+      route(
+        'HEAD',
+        '/zotero/ATTA0001.zip',
+        () => new Response(null, { headers: { etag: '"original"' } }),
+      ),
+      route(
+        'HEAD',
+        '/zotero/mcp-',
+        () =>
+          new Response(null, {
+            headers: { etag: '"temp"', 'Content-Length': String(uploaded?.length) },
+          }),
+      ),
+      route('MOVE', '/zotero/mcp-', () => new Response(null, { status: 204 })),
+      route('PUT', '/zotero/ATTA0001.prop', () => new Response(null, { status: 201 })),
     ]);
 
     const writer = new AttachmentWriter(
@@ -139,7 +153,9 @@ describe('AttachmentWriter.rename', () => {
       attachmentItem({ md5: digest }),
       'Vaswani - 2017 - Attention.pdf',
     );
-    expect(dav.requests[1]?.headers['if-match']).toBe('"original"');
+    expect(dav.requests.find((r) => r.method === 'MOVE')?.headers.destination).toBe(
+      '/zotero/ATTA0001.zip',
+    );
 
     expect(result.filename).toBe('Vaswani - 2017 - Attention.pdf');
     // The renamed file must be the zip entry name, not just the item metadata.
@@ -313,7 +329,7 @@ describe('stored attachment revisions', () => {
               'paper.pdf': PDF_BYTES,
               ...(hasExtra ? { 'resources/figure.png': PDF_BYTES } : {}),
             });
-            return new Response(bytes as BodyInit);
+            return new Response(bytes as BodyInit, { headers: { etag: '"old"' } });
           }),
           route('PUT', '/zotero/', () => new Response(null, { status: 201 })),
         ]);
@@ -331,7 +347,9 @@ describe('stored attachment revisions', () => {
             ? writer.rename(attachment, 'book.pdf')
             : operation === 'replace'
               ? writer.replace('ATTA0001', PDF_BYTES)
-              : writer.replaceFromStream('ATTA0001', new Blob([PDF_BYTES]).stream());
+              : writer.replaceFromStream('ATTA0001', async () => ({
+                  stream: new Blob([PDF_BYTES]).stream(),
+                }));
         await expect(task).rejects.toThrow();
         expect(
           [...dav.requests, ...zotero.requests].filter((r) => r.method !== 'GET'),
@@ -341,46 +359,14 @@ describe('stored attachment revisions', () => {
   }
 });
 
-test('a failed conditional archive write stops before sidecar and metadata changes', async () => {
-  const item = attachmentItem({ md5: digest });
-  const zotero = stubFetch([route('GET', '/users/1/items/ATTA0001', () => jsonResponse(item))]);
-  const dav = stubFetch([
-    route(
-      'GET',
-      '/zotero/ATTA0001.zip',
-      () =>
-        new Response(zipAttachment('paper.pdf', PDF_BYTES) as BodyInit, {
-          headers: { etag: '"v1"' },
-        }),
-    ),
-    route('PUT', '/zotero/ATTA0001.zip', () => new Response(null, { status: 412 })),
-  ]);
-  const writer = new AttachmentWriter(
-    new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: zotero.fetch }),
-    new WebDavClient({
-      url: 'https://dav.example.org',
-      username: 'u',
-      password: 'p',
-      fetch: dav.fetch,
-    }),
-  );
-  await expect(writer.replaceFromStream(item.key, new Blob([PDF_BYTES]).stream())).rejects.toThrow(
-    /412/,
-  );
-  expect(dav.requests[1]?.headers['if-match']).toBe('"v1"');
-  expect(dav.requests).toHaveLength(2);
-  expect(zotero.requests.every((r) => r.method === 'GET')).toBe(true);
-});
-
-describe('archive write outcomes', () => {
+describe('publishing an attachment archive', () => {
   const original = zipSync({ 'paper.pdf': PDF_BYTES, '.zotero-ft-info': new Uint8Array([1]) });
   const other = zipAttachment('elsewhere.txt', new Uint8Array([1, 2]));
   const item = attachmentItem({ md5: digest });
-  function fixture(mode: string) {
-    let current: Uint8Array = original;
-    let version = 1;
-    let puts = 0;
-    const calls: string[] = [];
+  const finalPath = '/zotero/ATTA0001.zip';
+
+  function fixture(mode = 'normal', initial: Uint8Array = original) {
+    const files = new Map<string, Uint8Array>([[finalPath, initial]]);
     const zotero = stubFetch([
       route('GET', '/users/1/items/ATTA0001', () => jsonResponse(item)),
       route(
@@ -390,36 +376,65 @@ describe('archive write outcomes', () => {
       ),
     ]);
     const dav = stubFetch([
-      route('GET', '/zotero/ATTA0001.zip', () => {
-        calls.push('GET');
-        return new Response(current as BodyInit, { headers: { ETag: `"v${version}"` } });
-      }),
-      route('PUT', '/zotero/ATTA0001.prop', () => {
-        calls.push('prop');
-        return new Response(null, { status: mode === 'sidecar' ? 403 : 201 });
-      }),
-      route('PUT', '/zotero/ATTA0001.zip', (request) => {
-        calls.push(`PUT ${request.headers['if-match']}`);
-        if (request.headers['if-match'] !== `"v${version}"`)
-          return new Response(null, { status: 412 });
-        const body = request.binaryBody as Uint8Array;
-        if (++puts === 1 && !['sidecar', 'conflict'].includes(mode)) {
-          if (mode !== 'unchanged') {
-            version++;
-            current =
-              mode === 'concurrent' ? other : mode.startsWith('partial') ? body.slice(0, 10) : body;
+      {
+        match: () => true,
+        respond: (request) => {
+          const path = pathOf(request.url);
+          const { method } = request;
+          if (path.endsWith('.prop'))
+            return new Response(null, { status: mode === 'sidecar' ? 403 : 201 });
+          if (method === 'PUT') {
+            if (mode === 'collision') return new Response(null, { status: 412 });
+            const body = request.binaryBody as Uint8Array;
+            files.set(path, mode.startsWith('short') ? body.slice(0, 10) : body);
+            if (mode === 'changed') files.set(finalPath, other);
+            if (mode === 'disconnect') throw new Error('lost');
+            if (mode === 'other-stage') {
+              files.set(path, other);
+              return new Response(null, { status: 201, headers: { ETag: '"mine"' } });
+            }
+            return new Response(null, {
+              status: mode === 'short405' ? 405 : mode === 'short502' ? 502 : 201,
+            });
           }
-          if (mode === 'disconnect') throw new Error('connection lost');
-          return new Response(null, { status: 502 });
-        }
-        if (mode === 'partial-conflict') {
-          current = other;
-          return new Response(null, { status: 412 });
-        }
-        current = body;
-        version++;
-        return new Response(null, { status: 201 });
-      }),
+          if (method === 'DELETE') {
+            if (mode === 'short-cleanup') return new Response(null, { status: 403 });
+            files.delete(path);
+            return new Response(null, { status: 204 });
+          }
+          if (method === 'MOVE') {
+            if (mode === 'unsupported') return new Response(null, { status: 405 });
+            if (mode.startsWith('missing')) {
+              files.delete(finalPath);
+              return new Response(null, { status: 403 });
+            }
+            if (mode === 'pending') throw new Error('unknown');
+            if (mode === 'other') {
+              files.set(finalPath, other);
+              return new Response(null, { status: 412 });
+            }
+            files.set(finalPath, files.get(path) as Uint8Array);
+            files.delete(path);
+            if (mode === 'lost') throw new Error('lost');
+            return new Response(null, { status: mode === 'late412' ? 412 : 204 });
+          }
+          if (mode === 'missing-unreadable' && !files.has(finalPath))
+            throw new Error('unavailable');
+          const body = files.get(path);
+          if (!body) return new Response(null, { status: 404 });
+          const etag =
+            body === initial
+              ? mode === 'weak'
+                ? 'W/"old"'
+                : '"old"'
+              : body === other
+                ? '"other"'
+                : '"new"';
+          return new Response(method === 'HEAD' ? null : (body as BodyInit), {
+            headers: { etag, 'Content-Length': String(body.length) },
+          });
+        },
+      },
     ]);
     const writer = new AttachmentWriter(
       new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: zotero.fetch }),
@@ -431,44 +446,183 @@ describe('archive write outcomes', () => {
         maxRetries: 1,
       }),
     );
+    const calls = (method: string) => dav.requests.filter((r) => r.method === method);
     return {
       writer,
+      files,
       calls,
-      contents: () => current,
+      requests: dav.requests,
       patches: () => zotero.requests.filter((r) => r.method === 'PATCH'),
     };
   }
-  for (const mode of ['complete', 'disconnect', 'unchanged']) {
-    test(`reconciles a ${mode} PUT before proceeding`, async () => {
+
+  for (const mode of ['normal', 'lost', 'late412']) {
+    test(`publishes once and checks both paths on ${mode} MOVE`, async () => {
       const f = fixture(mode);
       await f.writer.replace(item.key, new Uint8Array([2, 3]));
-      expect(f.calls).toEqual([
-        'GET',
-        'PUT "v1"',
-        'GET',
-        ...(mode === 'unchanged' ? ['PUT "v1"'] : []),
-        'prop',
+      const stage = pathOf(f.calls('PUT')[0]?.url as string);
+      expect(stage).toMatch(/^\/zotero\/mcp-ATTA0001-[0-9a-f-]{36}\.zip$/);
+      expect(f.calls('PUT')[0]?.headers['if-none-match']).toBe('*');
+      expect(f.calls('MOVE')).toHaveLength(1);
+      expect(f.calls('MOVE')[0]?.headers).toMatchObject({ destination: finalPath, overwrite: 'T' });
+      const actions = f.requests.map((r) => `${r.method} ${pathOf(r.url)}`);
+      expect(actions).toEqual([
+        `GET ${finalPath}`,
+        `PUT ${stage}`,
+        `HEAD ${stage}`,
+        `HEAD ${finalPath}`,
+        `MOVE ${stage}`,
+        ...(mode === 'normal' ? [] : [`HEAD ${finalPath}`, `HEAD ${stage}`]),
+        'PUT /zotero/ATTA0001.prop',
       ]);
+      expect(f.files.size).toBe(1);
+      expect(unzipSync(f.files.get(finalPath) as Uint8Array)['paper.pdf']).toEqual(
+        new Uint8Array([2, 3]),
+      );
       expect(f.patches()).toHaveLength(1);
-      expect(unzipSync(f.contents())['paper.pdf']).toEqual(new Uint8Array([2, 3]));
     });
   }
-  test('restores the exact original archive after a short PUT with the new ETag', async () => {
-    const f = fixture('partial');
-    await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(/ATTA0001.*restored/i);
-    expect(f.calls).toEqual(['GET', 'PUT "v1"', 'GET', 'PUT "v2"']);
-    expect(f.contents()).toEqual(original as Uint8Array);
-    expect(f.patches()).toHaveLength(0);
-  });
-  for (const mode of ['concurrent', 'partial-conflict']) {
-    test(`preserves other content on ${mode}`, async () => {
+  for (const mode of [
+    'short405',
+    'short502',
+    'short-success',
+    'disconnect',
+    'unsupported',
+    'changed',
+  ]) {
+    test(`keeps the existing ZIP on ${mode} and removes staging files`, async () => {
       const f = fixture(mode);
-      await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(/ATTA0001.*ZIP.*check/i);
-      expect(f.contents()).toEqual(other);
+      await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(
+        /ATTA0001.*ZIP.*not attempted/i,
+      );
+      expect(f.files.size).toBe(1);
+      expect(f.files.get(finalPath)).toEqual(mode === 'changed' ? other : original);
+      expect(f.calls('PUT')).toHaveLength(1);
+      expect(f.calls('MOVE')).toHaveLength(mode === 'unsupported' ? 1 : 0);
+      expect(f.calls('DELETE')).toHaveLength(1);
       expect(f.patches()).toHaveLength(0);
-      expect(f.calls).not.toContain('prop');
     });
   }
+  for (const mode of ['missing', 'missing-unreadable', 'pending', 'other', 'short-cleanup']) {
+    test(`names the preserved temporary archive on ${mode}`, async () => {
+      const f = fixture(mode);
+      const result = await f.writer.rename(item, 'new.pdf').catch((e: Error) => e.message);
+      const temp = pathOf(f.calls('PUT')[0]?.url as string);
+      expect(result).toContain(temp.split('/').pop() as string);
+      expect(result).toContain('not attempted');
+      expect(f.calls('MOVE')).toHaveLength(mode === 'short-cleanup' ? 0 : 1);
+      if (mode !== 'short-cleanup') expect(f.calls('DELETE')).toHaveLength(0);
+      if (mode.startsWith('missing')) {
+        expect(f.files.has(finalPath)).toBe(false);
+        expect(unzipSync(f.files.get(temp) as Uint8Array)['new.pdf']).toEqual(
+          new Uint8Array(PDF_BYTES),
+        );
+      }
+      if (mode === 'other') expect(f.files.get(finalPath)).toEqual(new Uint8Array(other));
+      expect(f.patches()).toHaveLength(0);
+    });
+  }
+  test('bounds transfers across writers and releases capacity on success and failure', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const busy = [fixture(), fixture('short405')].map((f) =>
+      f.writer.replaceFromStream(item.key, async () => {
+        await pending;
+        return { stream: new Blob([PDF_BYTES]).stream() };
+      }),
+    );
+    const next = fixture();
+    try {
+      await expect(next.writer.rename(item, 'new.pdf')).rejects.toThrow(/busy.*try again/i);
+      await expect(next.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(/busy.*try again/i);
+      let cancelled = false;
+      await expect(
+        next.writer.createFromStream({
+          filename: 'new.pdf',
+          body: new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        }),
+      ).rejects.toThrow(/busy.*try again/i);
+      expect(cancelled).toBe(true);
+      expect(next.requests).toHaveLength(0);
+    } finally {
+      release();
+      const results = await Promise.allSettled(busy);
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected']);
+    }
+    await Promise.all([
+      next.writer.rename(item, 'new.pdf'),
+      fixture().writer.replace(item.key, PDF_BYTES),
+    ]);
+  });
+  test('preserves changed staging content without moving it', async () => {
+    const f = fixture('other-stage');
+    await expect(f.writer.rename(item, 'new.pdf')).rejects.toThrow(/mcp-ATTA0001-.+\.zip/);
+    expect(f.calls('DELETE')).toHaveLength(0);
+    expect(f.calls('MOVE')).toHaveLength(0);
+    expect(f.files.get(finalPath)).toEqual(original);
+    expect(f.files.size).toBe(2);
+  });
+  test('never deletes a name that failed create-only staging', async () => {
+    const f = fixture('collision');
+    for (let i = 0; i < 2; i++)
+      await expect(f.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(/412/);
+    expect(new Set(f.calls('PUT').map((r) => r.url)).size).toBe(2);
+    expect(f.calls('DELETE')).toHaveLength(0);
+    expect(f.calls('MOVE')).toHaveLength(0);
+  });
+  test('can replace a streamed EPUB containing its own ZIP entries', async () => {
+    const book = zipAttachment('content.xml', new Uint8Array(150000));
+    const prior = await new Response(
+      zipStoredStream('book.epub', new Blob([new Uint8Array(book)]).stream().getReader()),
+    ).bytes();
+    const f = fixture('normal', prior);
+    await f.writer.replace(item.key, PDF_BYTES, undefined, true);
+    expect(f.calls('MOVE')).toHaveLength(1);
+  });
+  test('requires a strong ETag even with a matching checksum', async () => {
+    const f = fixture('weak');
+    await expect(f.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(/ETag/);
+    expect(f.calls('PUT')).toHaveLength(0);
+  });
+  for (const issue of ['short', 'expanded', 'damaged']) {
+    test(`checks the ${issue} DEFLATE payload even with explicit repair`, async () => {
+      const zip = zipSync({ 'paper.pdf': new Uint8Array(10000).fill(5) });
+      const meta = new DataView(zip.buffer);
+      const dir = meta.getUint32(zip.length - 6, true);
+      expect(meta.getUint16(dir + 10, true)).toBe(8);
+      if (issue === 'damaged') zip[30 + 'paper.pdf'.length] = 255;
+      else meta.setUint32(dir + 24, issue === 'expanded' ? 5 : 11000, true);
+      const f = fixture('normal', zip);
+      await expect(f.writer.replace(item.key, PDF_BYTES, undefined, true)).rejects.toThrow(
+        /WebDAV ZIP/i,
+      );
+      expect(f.calls('PUT')).toHaveLength(0);
+    });
+  }
+  test('rejects truncated archives before starting a repair', async () => {
+    const f = fixture('normal', original.slice(0, -12));
+    await expect(f.writer.replace(item.key, PDF_BYTES, undefined, true)).rejects.toThrow();
+    expect(f.calls('PUT')).toHaveLength(0);
+  });
+  test('streams originals and replacements over the old buffered limit', async () => {
+    const bytes = new Uint8Array(9 * 1024 * 1024).fill(42);
+    const f = fixture('normal', zipAttachment('paper.pdf', bytes));
+    const result = await f.writer.replaceFromStream(
+      item.key,
+      async () => ({ stream: new Blob([bytes]).stream() }),
+      'new.pdf',
+      true,
+    );
+    expect(result.bytes).toEqual(bytes.length);
+    expect(result.md5).toEqual(await md5Hex(bytes));
+    expect(f.calls('MOVE')).toHaveLength(1);
+  });
   test('reports a pending sidecar separately from the ZIP and record', async () => {
     const f = fixture('sidecar');
     await expect(f.writer.replace(item.key, PDF_BYTES)).rejects.toThrow(
@@ -483,22 +637,15 @@ describe('archive write outcomes', () => {
     );
     expect(f.patches()).toHaveLength(1);
   });
-  test('cancels an existing input stream on preflight failure', async () => {
-    let cancelled = false;
-    const writer = new AttachmentWriter(
-      new ZoteroClient({ apiKey: 'k', libraryId: 1, fetch: stubFetch([]).fetch }),
-      null,
-    );
+  test('does not open a source when preflight fails', async () => {
+    const f = fixture('weak');
+    let opened = false;
     await expect(
-      writer.replaceFromStream(
-        item.key,
-        new ReadableStream({
-          cancel() {
-            cancelled = true;
-          },
-        }),
-      ),
+      f.writer.replaceFromStream(item.key, async () => {
+        opened = true;
+        return { stream: new Blob([PDF_BYTES]).stream() };
+      }),
     ).rejects.toThrow();
-    expect(cancelled).toBe(true);
+    expect(opened).toBe(false);
   });
 });

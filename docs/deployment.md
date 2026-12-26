@@ -125,27 +125,44 @@ libraries the API instead lets you write `md5` and `mtime` directly, so an uploa
 2. Upload `{key}.zip` (the uncompressed file) and `{key}.prop` (mtime and hash) to WebDAV.
 3. Patch the item with `filename`, `md5` and `mtime`.
 
-New URL uploads stream up to 95 MiB. Downloads use HTTPS, upgrading an initial HTTP link
+URL uploads and replacements stream up to 95 MiB. Downloads use HTTPS, upgrading an initial HTTP link
 before making any request. A 30-second deadline covers redirects and response headers.
 Each subsequent read has a 30-second idle timeout. For `base64Data` the entire MCP request
 must fit in 4 MiB, so the decoded file must be smaller than 3 MiB.
 
-**Replacing and renaming.** The Worker checks the item and original ZIP before downloading
-a replacement. It keeps the original ZIP for recovery and finishes the download before
-writing. The original ZIP may be at most 9 MiB, with a single file up to 8 MiB after
-extraction. The replacement may be at most 8 MiB. Use Zotero Desktop for larger files.
-These limits also apply to repairs. Desktop bookkeeping entries are skipped on extraction.
+**Replacing and renaming.** The Worker checks the item version, the original ZIP's
+strong ETag and the file checksum before opening a replacement URL. It streams the file
+again to rename it. These operations support one file up to 95 MiB inside a ZIP up to
+96 MiB, including Desktop cache entries. The archive must use a standard ZIP directory
+in the last 128 KiB and a stored or DEFLATE-compressed file. Use Zotero Desktop for
+larger or unsupported archives. The separate PDF reader's ZIP limit remains 64 MiB.
 
-**Recovery.** Check the reported attachment key, ZIP, `.prop` and Zotero record if an
-operation stops partway through. These writes are separate. The Worker checks an uncertain
-ZIP write against WebDAV before retrying or trying to restore the old ZIP. Use a server
-that preserves strong ETags and honors conditional writes. Without a strong ETag, a regular
-replacement or rename cannot guard against a concurrent file change.
+The rename preview requests the ZIP directory. It reports `too large` for files or archives
+above the limits and `size unverified` if the size cannot be checked cheaply. A server that
+ignores ranges can require another full read when applying a change. Each Worker isolate
+handles up to two attachment transfers at a time. Retry a busy operation after one finishes.
+
+**WebDAV requirements.** Give the account permission to read, create, update, move and
+delete files in the Zotero directory. Keep enough space for both ZIPs. The server and proxy
+must preserve strong ETags, support HEAD with the stored size, honor create-only PUT and
+support MOVE with the Overwrite header. The Worker uploads to a unique temporary ZIP,
+checks its length and revision, and rechecks the item and original ETag before MOVE.
+It never falls back to overwriting an existing ZIP with PUT. Avoid editing the same file
+during a transfer. A change between the final check and MOVE can still race with the update.
+
+**Recovery.** MOVE, the `.prop` upload and the Zotero update are separate steps. If MOVE
+has an uncertain outcome, the Worker checks both paths before continuing. It retries
+transient `.prop` failures a limited number of times. If an operation stops, check the
+reported key and completed steps before retrying. Keep any named `mcp-<key>-<uuid>.zip`
+until the final ZIP, sidecar and item agree. Some servers remove the destination before
+renaming the source. If the destination is missing, immediately save the temporary ZIP
+elsewhere before Desktop can clean up old orphaned files. A stopped Worker may leave
+a temporary file even when it cannot report its name.
 
 After checking the item and securing a known good copy, explicitly set `confirmRepair: true`
 with `replaceAttachmentKey` in `zotero_put_attachment` to re-upload a missing file or one
-with a missing or mismatched checksum. Missing ZIPs use create-only writes. Replacing
-an existing file with an unverified checksum requires a strong ETag. Unreadable archives
+with a missing or mismatched checksum. Missing ZIPs use MOVE with overwrite disabled.
+All existing ZIPs require strong ETags. Unreadable archives
 and multi-file snapshots require manual recovery.
 
 Cloudflare HTTP 530 on a WebDAV PUT is Origin DNS. A Worker `fetch` to an orange-cloud Tunnel

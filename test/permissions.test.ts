@@ -90,6 +90,7 @@ function fixture(
   responseFor?: (path: string, method: string, headers: Headers) => Response | undefined,
 ) {
   const changes: string[] = [];
+  let stagedSize = 0;
   const record = (key: string, itemType: string, data: Record<string, unknown> = {}) => ({
     key,
     version: 1,
@@ -117,7 +118,8 @@ function fixture(
         const url = new URL(String(input));
         const method = init?.method ?? 'GET';
         const path = url.pathname;
-        if (init?.body instanceof ReadableStream) await new Response(init.body).arrayBuffer();
+        if (init?.body instanceof ReadableStream)
+          stagedSize = (await new Response(init.body).arrayBuffer()).byteLength;
         if (!['GET', 'HEAD'].includes(method)) changes.push(`${method} ${path}`);
         const response = responseFor?.(path, method, new Headers(init?.headers));
         if (response) return response;
@@ -128,7 +130,14 @@ function fixture(
         }
         if (url.hostname === 'api.crossref.org')
           return jsonResponse({ message: { title: ['Example'] } });
-        if (path.endsWith('.zip')) return new Response(archive as BodyInit);
+        if (path.startsWith('/zotero/mcp-'))
+          return new Response(null, {
+            headers: { etag: '"stage"', 'Content-Length': String(stagedSize) },
+          });
+        if (path.endsWith('.zip'))
+          return new Response(method === 'HEAD' ? null : (archive as BodyInit), {
+            headers: { etag: '"1"', 'Content-Length': String(archive.length) },
+          });
         if (path.endsWith('/children')) {
           const children = path.includes(key) ? [file] : [];
           return jsonResponse(children, { headers: { 'Total-Results': String(children.length) } });
@@ -577,6 +586,7 @@ test('reports the outcome without echoing file download details', async () => {
     await f.close();
   }
 });
+
 test('limits batch errors to object numbers and status', async () => {
   const f = fixture(full, digest, (_path, method) =>
     method === 'POST'
@@ -663,7 +673,7 @@ describe('replacing an attachment', () => {
           }),
           {
             headers:
-              source === 'oversized' ? { 'Content-Length': String(8 * 1024 * 1024 + 1) } : {},
+              source === 'oversized' ? { 'Content-Length': String(95 * 1024 * 1024 + 1) } : {},
           },
         );
       });
@@ -673,7 +683,12 @@ describe('replacing an attachment', () => {
           name: 'zotero_put_attachment',
           arguments: { sourceUrl, replaceAttachmentKey },
         });
-        expect(f.changes).toEqual([]);
+        // If opening succeeded, a partial temporary PUT must be cleaned up.
+        if (['interrupted', 'short', 'empty'].includes(source))
+          expect(f.changes).toEqual([
+            expect.stringMatching(/^DELETE \/zotero\/mcp-FILE0001-[0-9a-f-]+\.zip$/),
+          ]);
+        else expect(f.changes).toEqual([]);
         expect(result.isError).toBe(true);
         expect(JSON.stringify(result)).not.toContain('private URL');
         if (source === 'oversized') expect(cancelled).toBe(true);
@@ -699,7 +714,7 @@ describe('replacing an attachment', () => {
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain('changed');
       expect(calls.indexOf('/bad%.pdf')).toBeGreaterThan(1);
-      expect(f.changes).toEqual([]);
+      expect(f.changes.map((c) => c.split(' ')[0])).toEqual(['PUT', 'DELETE']);
     } finally {
       await f.close();
     }
@@ -712,10 +727,15 @@ describe('replacing an attachment', () => {
         scenario === 'unrecorded' ? null : 'other',
         (path, method, headers) => {
           if (!path.endsWith('.zip')) return;
+          if (method === 'MOVE') {
+            conditions.push(headers.get('Overwrite') ?? '');
+            return new Response(null, { status: 204 });
+          }
           if (method === 'PUT') {
             conditions.push(headers.get('If-Match') ?? headers.get('If-None-Match') ?? '');
             return new Response(null, { status: 201 });
           }
+          if (path.startsWith('/zotero/mcp-')) return;
           if (scenario === 'missing') return new Response(null, { status: 404 });
           const bytes = scenario === 'snapshot' ? zipSync({ 'a.pdf': pdf, 'b.pdf': pdf }) : archive;
           return new Response(bytes as BodyInit, {
@@ -734,7 +754,7 @@ describe('replacing an attachment', () => {
         expect(f.changes).toEqual([]);
         const refused = ['snapshot', 'weak'].includes(scenario);
         expect(Boolean((await put(true)).isError)).toBe(refused);
-        expect(conditions).toEqual(refused ? [] : [scenario === 'missing' ? '*' : '"1"']);
+        expect(conditions).toEqual(refused ? [] : ['*', scenario === 'missing' ? 'F' : 'T']);
       } finally {
         await f.close();
       }
@@ -784,10 +804,112 @@ test('checks the imported parent before opening the PDF and reports sidecar prog
   }
 });
 
+test('marks an oversized expanded file using only the ZIP suffix during preview', async () => {
+  const payload = zipSync({ 'file.pdf': pdf });
+  const view = new DataView(payload.buffer);
+  view.setUint32(view.getUint32(payload.length - 6, true) + 24, 95 * 1024 * 1024 + 1, true);
+  const seen: string[] = [];
+  const f = fixture(read, digest, (path, method, headers) => {
+    if (!path.endsWith('.zip')) return;
+    if (method === 'HEAD')
+      return new Response(null, {
+        headers: { ETag: '"v1"', 'Content-Length': String(payload.length) },
+      });
+    seen.push(headers.get('range') ?? 'full');
+    return new Response(payload as BodyInit, {
+      status: 206,
+      headers: { ETag: '"v1"', 'Content-Range': `bytes 0-${payload.length - 1}/${payload.length}` },
+    });
+  });
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_rename_attachments',
+      arguments: { itemKeys: [key] },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied: false,
+      planned: [{ status: 'too large' }],
+    });
+    expect(seen).toEqual(['bytes=-131072']);
+    expect(f.changes).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+test('does not download an entire ZIP during preview if the server ignores ranges', async () => {
+  let cancelled = false;
+  let chunks = 0;
+  const f = fixture(read, digest, (path) => {
+    if (!path.endsWith('.zip')) return;
+    return new Response(
+      new ReadableStream({
+        pull(controller) {
+          if (++chunks > 16) controller.close();
+          else controller.enqueue(new Uint8Array(65536));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { headers: { etag: '"v1"' } },
+    );
+  });
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_rename_attachments',
+      arguments: { itemKeys: [key] },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied: false,
+      planned: [{ status: 'size unverified' }],
+    });
+    expect(cancelled).toBe(true);
+    expect(chunks).toBeLessThan(6);
+    expect(f.changes).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('explains the file and ZIP limits in both rename previews without reading oversized files', async () => {
+  const files: string[] = [];
+  const f = fixture(read, digest, (path, method) => {
+    if (path.endsWith('.zip')) {
+      files.push(method);
+      return new Response(null, { headers: { 'Content-Length': String(97 * 1024 * 1024) } });
+    }
+  });
+  try {
+    await f.connect();
+    const result = await f.client.callTool({
+      name: 'zotero_rename_attachments',
+      arguments: { itemKeys: [key] },
+    });
+    expect(result.structuredContent).toMatchObject({
+      applied: false,
+      planned: [{ status: expect.stringContaining('too large') }],
+      note: expect.stringContaining('95 MiB'),
+    });
+    for (const output of [result.content, result.structuredContent]) {
+      expect(JSON.stringify(output)).toContain('95 MiB');
+      expect(JSON.stringify(output)).toContain('96 MiB');
+      expect(JSON.stringify(output)).toContain('reject');
+    }
+    expect(files).toEqual(['GET']);
+    expect(f.changes).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
 test('explains the preflight limit for oversized renames', async () => {
   const f = fixture(full, digest, (path) =>
     path.endsWith('.zip')
-      ? new Response(pdf, { headers: { 'content-length': String(9 * 1024 * 1024 + 1) } })
+      ? new Response(pdf, {
+          headers: { etag: '"large"', 'content-length': String(96 * 1024 * 1024 + 1) },
+        })
       : undefined,
   );
   try {

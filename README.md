@@ -99,7 +99,7 @@ Use `zotero_read_attachment` for read-only access. Clients that previously sent
 `writeBackIndex` must omit it and call `zotero_index_attachment` separately to update
 Zotero's full-text index. That write requires the complete PDF and rejects page ranges.
 
-Before replacing or renaming a file, check the [size limits and recovery steps](docs/deployment.md#how-webdav-writes-work).
+Replacing or renaming a file requires strong WebDAV ETags and MOVE. See the [size limits and recovery steps](docs/deployment.md#how-webdav-writes-work).
 When merging groups or permanently deleting items, inspect the returned keys and statuses
 before resuming an interrupted batch.
 

@@ -190,6 +190,55 @@ test('enforces the combined expanded byte limit before unpacking', () => {
   expect(() => unzipAttachment(bytes, undefined, 90)).toThrow(/limit/);
 });
 
+test('stops immediately when the server declines the initial archive write', async () => {
+  for (const status of [401, 403, 404, 412, 413, 423]) {
+    const dav = stubFetch([{ match: () => true, respond: () => new Response(null, { status }) }]);
+    const client = new WebDavClient({ url: 'https://dav.example.org', ...creds, fetch: dav.fetch });
+    await expect(client.putZip('FILE0001', new Uint8Array([1]))).rejects.toThrow(String(status));
+    expect(dav.requests.map((r) => r.method)).toEqual(['PUT']);
+  }
+});
+
+for (const status of [429, 502, 503]) {
+  test(`retries the same sidecar after a temporary ${status}`, async () => {
+    const props = { mtime: 9000, hash: 'd41d8cd98f00b204e9800998ecf8427e' };
+    let attempts = 0;
+    const dav = stubFetch([
+      route(
+        'PUT',
+        '/zotero/FILE0001.prop',
+        () => new Response(null, { status: ++attempts === 1 ? status : 201 }),
+      ),
+      route('GET', '/zotero/FILE0001.prop', () => new Response(null, { status: 404 })),
+    ]);
+    const client = new WebDavClient({
+      url: 'https://dav.example.org',
+      ...creds,
+      maxRetries: 1,
+      fetch: dav.fetch,
+    });
+    await client.putProp('FILE0001', props);
+    expect(dav.requests.map((r) => r.method)).toEqual(['PUT', 'PUT']);
+    expect(dav.requests.map((r) => r.body)).toEqual([renderProp(props), renderProp(props)]);
+  });
+}
+
+test('bounds sidecar retries and checks the last outcome', async () => {
+  const props = { mtime: 9000, hash: 'd41d8cd98f00b204e9800998ecf8427e' };
+  const dav = stubFetch([
+    route('PUT', '/zotero/FILE0001.prop', () => new Response(null, { status: 503 })),
+    route('GET', '/zotero/FILE0001.prop', () => new Response(null, { status: 404 })),
+  ]);
+  const client = new WebDavClient({
+    url: 'https://dav.example.org',
+    ...creds,
+    maxRetries: 1,
+    fetch: dav.fetch,
+  });
+  await expect(client.putProp('FILE0001', props)).rejects.toThrow('503');
+  expect(dav.requests.map((r) => r.method)).toEqual(['PUT', 'PUT', 'GET']);
+});
+
 test('confirms a sidecar after an ambiguous PUT without repeating it', async () => {
   const props = { mtime: 9000, hash: 'd41d8cd98f00b204e9800998ecf8427e' };
   const dav = stubFetch([
@@ -217,4 +266,82 @@ test('does not accept a truncated sidecar after a lost PUT response', async () =
   const client = new WebDavClient({ url: 'https://dav.example.org', ...creds, fetch: dav.fetch });
   await expect(client.putProp('FILE0001', props)).rejects.toThrow();
   expect(dav.requests.map((r) => r.method)).toEqual(['PUT', 'GET']);
+});
+
+describe('ZIP inspection', () => {
+  const data = new Uint8Array(140000).fill(9);
+  const original = zipSync(
+    { '.zotero-ft-info': new Uint8Array(5), 'paper.pdf': data },
+    { level: 0 },
+  );
+  const tail = original.slice(-128 * 1024);
+  const etag = '"first"';
+  const range = `bytes ${original.length - tail.length}-${original.length - 1}/${original.length}`;
+  function client(reply: () => Response, revision = etag) {
+    const dav = stubFetch([
+      route('GET', '/zotero/', (r) => {
+        if (r.headers.range) return reply();
+        let i = 0;
+        return new Response(
+          new ReadableStream({
+            pull(c) {
+              if (i === original.length) return c.close();
+              const end = Math.min(original.length, i + (i < 110 ? 1 : 4000));
+              c.enqueue(original.slice(i, end));
+              i = end;
+            },
+          }),
+          { headers: { etag: revision } },
+        );
+      }),
+    ]);
+    return new WebDavClient({ url: 'https://dav.example.org', ...creds, fetch: dav.fetch });
+  }
+  const suffix = () =>
+    new Response(tail, { status: 206, headers: { etag, 'Content-Range': range } });
+  test('reads a split local header after the cache entry', async () => {
+    const file = await client(suffix).inspectZip('TEST0001');
+    expect(file?.bytes).toBe(data.length);
+    expect(await new Response(await file?.open()).bytes()).toEqual(data);
+  });
+  test('stops an oversized range response at the requested suffix', async () => {
+    let reads = 0,
+      cancelled = false;
+    const dav = client(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(c) {
+              if (++reads > 10) c.close();
+              else c.enqueue(new Uint8Array(65536));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 206, headers: { etag, 'Content-Range': range } },
+        ),
+    );
+    await expect(dav.inspectZip('TEST0001', true)).rejects.toThrow();
+    expect(cancelled).toBe(true);
+    expect(reads).toBeLessThan(6);
+  });
+  test('checks the ETag of the payload against the directory', async () => {
+    const file = await client(suffix, '"changed"').inspectZip('TEST0001');
+    if (!file) throw Error('missing file');
+    await expect(file.open()).rejects.toThrow(/changed/);
+  });
+  for (const [name, value] of [
+    ['short response', tail.slice(10)],
+    ['missing range', tail],
+    ['wrong range', tail],
+  ] as const) {
+    test(`rejects a ${name} in a partial response`, async () => {
+      const headers = new Headers({ etag });
+      if (name !== 'missing range')
+        headers.set('Content-Range', name === 'wrong range' ? 'bytes 0-99/1000' : range);
+      const dav = client(() => new Response(value, { status: 206, headers }));
+      await expect(dav.inspectZip('TEST0001')).rejects.toThrow();
+    });
+  }
 });
